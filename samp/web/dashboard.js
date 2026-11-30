@@ -1,7 +1,7 @@
 /* SAMP 大屏幕主画面控制器：驱动 5 联 KPI、动态 SVG 采样流拓扑、全息成功率圆环与 Canvas 趋势图 */
 
 (function () {
-  const { $, esc, t, api, toast, formatBytes, initChrome, onLangChange, onThemeChange, syncAlarmsFromStatus } = window.SAMP;
+  const { $, esc, t, api, toast, formatBytes, initChrome, onLangChange, onThemeChange, syncAlarmsFromStatus, syncSidebarHealthMini } = window.SAMP;
 
   const CIRCUMFERENCE = 2 * Math.PI * 44; // r=44 => 276.46
   const state = {
@@ -161,12 +161,15 @@
       if (!m.sched.enabled) {
         sideSched.textContent = t("state.disabled_sched");
         sideSched.className = "warn";
+        syncSidebarHealthMini?.("warn");
       } else if (m.sched.last_error) {
         sideSched.textContent = t("state.error");
         sideSched.className = "danger";
+        syncSidebarHealthMini?.("danger");
       } else {
         sideSched.textContent = t("state.running");
         sideSched.className = "ok";
+        syncSidebarHealthMini?.("ok");
       }
     }
     $("side-enabled").textContent = `${m.enabledDefs} / ${m.totalDefs}`;

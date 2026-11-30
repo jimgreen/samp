@@ -14,8 +14,12 @@
       document.documentElement.setAttribute("data-color-scheme", dark.indexOf(theme) >= 0 ? "dark" : "light");
       var sm = localStorage.getItem("samp_sidebar_mode") === "docked" ? "docked" : "floating";
       var sh = sm === "docked" && localStorage.getItem("samp_sidebar_hidden") === "1" ? "1" : "0";
+      var sr = sm === "docked" && localStorage.getItem("samp_sidebar_rail") === "1" ? "1" : "0";
+      var sw = Number(localStorage.getItem("samp_sidebar_width"));
       document.documentElement.setAttribute("data-sidebar-mode", sm);
       document.documentElement.setAttribute("data-sidebar-hidden", sh);
+      document.documentElement.setAttribute("data-sidebar-rail", sr);
+      if (sw >= 168 && sw <= 340) document.documentElement.style.setProperty("--sidebar-w", Math.round(sw) + "px");
     })();
   </script>
   <link rel="stylesheet" href="/static/samp.css">
@@ -92,37 +96,83 @@
 
   <div class="portal-body" id="app-shell">
     <aside class="portal-sidebar" id="portal-sidebar">
-      <div class="portal-nav-group">
-        <div class="sidebar-controls">
-          <div class="sidebar-mode-seg" role="group">
-            <button type="button" class="sidebar-mode-btn active" data-sidebar-mode-btn="floating" data-i18n="sidebar.mode_floating">悬浮</button>
-            <button type="button" class="sidebar-mode-btn" data-sidebar-mode-btn="docked" data-i18n="sidebar.mode_docked">内嵌</button>
-          </div>
+      <div class="sidebar-controls">
+        <div class="sidebar-mode-seg" role="group">
+          <button type="button" class="sidebar-mode-btn active" data-sidebar-mode-btn="floating" data-i18n="sidebar.mode_floating">悬浮</button>
+          <button type="button" class="sidebar-mode-btn" data-sidebar-mode-btn="docked" data-i18n="sidebar.mode_docked">内嵌</button>
+        </div>
+        <div class="sidebar-action-btns">
+          <button type="button" id="btn-sidebar-rail" class="sidebar-rail-btn" data-i18n-title="sidebar.collapse_rail">
+            <svg class="ico ico-xs" viewBox="0 0 24 24"><polyline points="11 17 6 12 11 7"/><polyline points="18 17 13 12 18 7"/></svg>
+          </button>
           <button type="button" id="btn-sidebar-hide" class="sidebar-hide-btn" data-i18n-title="sidebar.hide">
             <svg class="ico ico-xs" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
           </button>
         </div>
-        <div class="portal-nav-title" data-i18n="nav.group_overview">态势总览</div>
-        <a class="portal-nav-item" href="/dashboard">
-          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
-          <span data-i18n="nav.dashboard">大屏主画面</span>
-        </a>
-        <div class="portal-nav-title" data-i18n="nav.group_config">采样配置</div>
-        <a class="portal-nav-item" href="/definitions">
-          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/></svg>
-          <span data-i18n="nav.definitions">采样定义</span>
-        </a>
-        <div class="portal-nav-title" data-i18n="nav.group_monitor">监控与分析</div>
-        <a class="portal-nav-item" href="/runtime">
-          <svg class="ico" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-          <span data-i18n="nav.runtime">运行监控</span>
-        </a>
-        <a class="portal-nav-item active" href="/query">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
-          <span data-i18n="nav.query">采样查询</span>
-          <span class="nav-arrow">▸</span>
-        </a>
       </div>
+
+      <nav class="portal-nav-group" aria-label="Main Navigation">
+        <span class="nav-indicator" id="nav-indicator" aria-hidden="true"></span>
+
+        <div class="acc-group is-open" data-group-id="overview">
+          <button type="button" class="acc-head" aria-expanded="true">
+            <span class="acc-drag-handle" data-i18n-title="sidebar.drag_group" aria-hidden="true">
+              <svg class="ico ico-xs" viewBox="0 0 16 16"><circle cx="5.5" cy="4" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="4" r="1.1" fill="currentColor" stroke="none"/><circle cx="5.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="5.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>
+            </span>
+            <span class="acc-title" data-i18n="nav.group_overview">态势总览</span>
+            <svg class="ico acc-caret" viewBox="0 0 24 24"><polyline points="9 6 15 12 9 18"/></svg>
+          </button>
+          <div class="acc-children">
+            <div class="acc-inner">
+              <a class="portal-nav-item" href="/dashboard">
+                <span class="nav-icon-slot"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg></span>
+                <span class="nav-label" data-i18n="nav.dashboard">大屏主画面</span>
+              </a>
+            </div>
+          </div>
+        </div>
+
+        <div class="acc-group is-open" data-group-id="config">
+          <button type="button" class="acc-head" aria-expanded="true">
+            <span class="acc-drag-handle" data-i18n-title="sidebar.drag_group" aria-hidden="true">
+              <svg class="ico ico-xs" viewBox="0 0 16 16"><circle cx="5.5" cy="4" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="4" r="1.1" fill="currentColor" stroke="none"/><circle cx="5.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="5.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>
+            </span>
+            <span class="acc-title" data-i18n="nav.group_config">采样配置</span>
+            <svg class="ico acc-caret" viewBox="0 0 24 24"><polyline points="9 6 15 12 9 18"/></svg>
+          </button>
+          <div class="acc-children">
+            <div class="acc-inner">
+              <a class="portal-nav-item" href="/definitions">
+                <span class="nav-icon-slot"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/></svg></span>
+                <span class="nav-label" data-i18n="nav.definitions">采样定义</span>
+              </a>
+            </div>
+          </div>
+        </div>
+
+        <div class="acc-group is-open" data-group-id="monitor">
+          <button type="button" class="acc-head" aria-expanded="true">
+            <span class="acc-drag-handle" data-i18n-title="sidebar.drag_group" aria-hidden="true">
+              <svg class="ico ico-xs" viewBox="0 0 16 16"><circle cx="5.5" cy="4" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="4" r="1.1" fill="currentColor" stroke="none"/><circle cx="5.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="5.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>
+            </span>
+            <span class="acc-title" data-i18n="nav.group_monitor">监控与分析</span>
+            <svg class="ico acc-caret" viewBox="0 0 24 24"><polyline points="9 6 15 12 9 18"/></svg>
+          </button>
+          <div class="acc-children">
+            <div class="acc-inner">
+              <a class="portal-nav-item" href="/runtime">
+                <span class="nav-icon-slot"><svg class="ico" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>
+                <span class="nav-label" data-i18n="nav.runtime">运行监控</span>
+              </a>
+              <a class="portal-nav-item active" href="/query">
+                <span class="nav-icon-slot"><svg class="ico" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg></span>
+                <span class="nav-label" data-i18n="nav.query">采样查询</span>
+                <span class="nav-arrow">▸</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </nav>
 
       <div class="sidebar-health">
         <div class="health-row">
@@ -142,6 +192,12 @@
           <strong id="side-size">—</strong>
         </div>
       </div>
+
+      <button type="button" id="btn-sidebar-health-mini" class="sidebar-health-mini" data-i18n-title="sidebar.health_title">
+        <svg class="ico" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      </button>
+
+      <div class="portal-sidebar-resizer" id="portal-sidebar-resizer" data-i18n-title="sidebar.resize" aria-hidden="true"></div>
     </aside>
 
   <div class="main-column">

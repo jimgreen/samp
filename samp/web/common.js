@@ -347,9 +347,23 @@ async function pollAlarms() {
   } catch {}
 }
 
-/* ===================== 全站统一左栏双模式（悬浮/内嵌 + 均可隐藏）与指挥舱桥时钟 ===================== */
+/* ===================== 全站统一高质感侧边栏（6 项交互 + 双模式持久化）与指挥舱桥时钟 ===================== */
 const SIDEBAR_MODE_KEY = "samp_sidebar_mode";
 const SIDEBAR_HIDDEN_KEY = "samp_sidebar_hidden";
+const SIDEBAR_RAIL_KEY = "samp_sidebar_rail";
+const SIDEBAR_WIDTH_KEY = "samp_sidebar_width";
+const SIDEBAR_ACC_KEY = "samp_sidebar_acc";
+const SIDEBAR_ORDER_KEY = "samp_sidebar_order";
+const SIDEBAR_DEFAULT_W = 204;
+const SIDEBAR_MIN_W = 168;
+const SIDEBAR_MAX_W = 340;
+
+function syncSidebarHealthMini(statusCls) {
+  const mini = $("btn-sidebar-health-mini");
+  if (!mini) return;
+  mini.classList.remove("ok", "warn", "danger");
+  if (statusCls) mini.classList.add(statusCls);
+}
 
 function initPortalSidebar() {
   const sidebar = $("portal-sidebar");
@@ -358,12 +372,34 @@ function initPortalSidebar() {
   sidebar.dataset.portalBound = "1";
 
   const root = document.documentElement;
+  const navGroup = sidebar.querySelector(".portal-nav-group");
+  const indicator = $("nav-indicator");
   const toggleBtn = $("btn-sidebar-toggle");
   const hideBtn = $("btn-sidebar-hide");
+  const railBtn = $("btn-sidebar-rail");
+  const resizer = $("portal-sidebar-resizer");
+  const healthMiniBtn = $("btn-sidebar-health-mini");
   const modeButtons = [...sidebar.querySelectorAll("[data-sidebar-mode-btn]")];
 
   const getMode = () => (localStorage.getItem(SIDEBAR_MODE_KEY) === "docked" ? "docked" : "floating");
   const getDockedHidden = () => localStorage.getItem(SIDEBAR_HIDDEN_KEY) === "1";
+  const getRail = () => localStorage.getItem(SIDEBAR_RAIL_KEY) === "1";
+  const isRailActive = () => getMode() === "docked" && !getDockedHidden() && getRail();
+
+  const clampW = (w) => Math.max(SIDEBAR_MIN_W, Math.min(SIDEBAR_MAX_W, Math.round(w)));
+  const applySidebarWidth = (w, persist = false) => {
+    const val = clampW(Number(w) || SIDEBAR_DEFAULT_W);
+    root.style.setProperty("--sidebar-w", `${val}px`);
+    if (persist) localStorage.setItem(SIDEBAR_WIDTH_KEY, String(val));
+  };
+
+  // 初始化持久化宽度
+  const savedW = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+  if (Number.isFinite(savedW) && savedW >= SIDEBAR_MIN_W) {
+    applySidebarWidth(savedW, false);
+  } else {
+    applySidebarWidth(SIDEBAR_DEFAULT_W, false);
+  }
 
   let hideTimer = null;
   let suppressUntil = 0;
@@ -380,17 +416,167 @@ function initPortalSidebar() {
     setTimeout(() => window.dispatchEvent(new Event("resize")), 220);
   };
 
-  const syncUI = () => {
+  /* ---------- ① 滑动指示器（GPU translate3d + ResizeObserver 校准） ---------- */
+  const syncIndicator = (targetEl = null, instant = false) => {
+    if (!navGroup || !indicator) return;
+    const activeEl = targetEl || navGroup.querySelector(".portal-nav-item.active");
+    if (!activeEl) {
+      indicator.style.opacity = "0";
+      return;
+    }
+    const group = activeEl.closest(".acc-group");
+    const groupOpen = !group || group.classList.contains("is-open") || isRailActive();
+    const itemRect = activeEl.getBoundingClientRect();
+    if (!groupOpen || itemRect.height < 8) {
+      indicator.style.opacity = "0";
+      return;
+    }
+    const navRect = navGroup.getBoundingClientRect();
+    const y = itemRect.top - navRect.top + navGroup.scrollTop + 4;
+    const h = Math.max(16, itemRect.height - 8);
+    if (instant) indicator.style.transition = "none";
+    indicator.style.transform = `translate3d(0, ${Math.round(y)}px, 0)`;
+    indicator.style.height = `${Math.round(h)}px`;
+    indicator.style.opacity = "";
+    indicator.classList.add("is-ready");
+    if (instant) {
+      indicator.getBoundingClientRect();
+      indicator.style.transition = "";
+    }
+  };
+
+  /* ---------- ④ 浮出式菜单（body 级 fixed 定位，防裁切 + 150ms 延迟关闭） ---------- */
+  let flyoutEl = $("samp-sidebar-flyout");
+  if (!flyoutEl) {
+    flyoutEl = document.createElement("div");
+    flyoutEl.id = "samp-sidebar-flyout";
+    flyoutEl.className = "sidebar-flyout";
+    flyoutEl.hidden = true;
+    document.body.appendChild(flyoutEl);
+  }
+  let flyoutCloseTimer = null;
+
+  const cancelFlyoutClose = () => {
+    if (flyoutCloseTimer) {
+      clearTimeout(flyoutCloseTimer);
+      flyoutCloseTimer = null;
+    }
+  };
+
+  const hideFlyoutImmediate = () => {
+    cancelFlyoutClose();
+    flyoutEl.classList.remove("open");
+    flyoutEl.hidden = true;
+  };
+
+  const scheduleFlyoutClose = (delay = 150) => {
+    cancelFlyoutClose();
+    flyoutCloseTimer = setTimeout(hideFlyoutImmediate, delay);
+  };
+
+  const positionFlyout = (triggerEl) => {
+    const r = triggerEl.getBoundingClientRect();
+    flyoutEl.hidden = false;
+    const fw = flyoutEl.offsetWidth;
+    const fh = flyoutEl.offsetHeight;
+    const top = Math.min(window.innerHeight - fh - 10, Math.max(60, r.top - 4));
+    const left = Math.min(window.innerWidth - fw - 10, r.right + 8);
+    flyoutEl.style.top = `${Math.round(top)}px`;
+    flyoutEl.style.left = `${Math.round(left)}px`;
+    requestAnimationFrame(() => flyoutEl.classList.add("open"));
+  };
+
+  const buildNavFlyoutHtml = (navItem) => {
+    const href = navItem.getAttribute("href") || "/";
+    const labelText = navItem.querySelector(".nav-label")?.textContent?.trim() || navItem.textContent.trim();
+    const groupTitle = navItem.closest(".acc-group")?.querySelector(".acc-title")?.textContent?.trim() || "";
+    const curPath = location.pathname;
+    const curHash = location.hash;
+
+    if (href === "/runtime") {
+      const subLinks = [
+        { href: "/runtime", label: t("rt.tab_status"), active: curPath === "/runtime" && (!curHash || curHash === "#status") },
+        { href: "/runtime#logs", label: t("rt.tab_logs"), active: curPath === "/runtime" && curHash === "#logs" },
+        { href: "/runtime#storage", label: t("rt.tab_storage"), active: curPath === "/runtime" && curHash === "#storage" }
+      ];
+      return (
+        `<div class="flyout-head"><span>${esc(labelText)}</span><span class="flyout-group-tag">${esc(groupTitle)}</span></div>` +
+        subLinks
+          .map(
+            (lk) =>
+              `<a class="flyout-link${lk.active ? " active" : ""}" href="${lk.href}"><span>${esc(lk.label)}</span><span>▸</span></a>`
+          )
+          .join("")
+      );
+    }
+
+    const isActive = navItem.classList.contains("active");
+    return (
+      `<div class="flyout-head"><span>${esc(labelText)}</span><span class="flyout-group-tag">${esc(groupTitle)}</span></div>` +
+      `<a class="flyout-link${isActive ? " active" : ""}" href="${esc(href)}"><span>${esc(labelText)}</span><span>↗</span></a>`
+    );
+  };
+
+  const buildHealthFlyoutHtml = () => {
+    const rows = [...sidebar.querySelectorAll(".sidebar-health .health-row")].map((row) => {
+      const k = row.querySelector("span")?.textContent || "";
+      const vEl = row.querySelector("strong");
+      const v = vEl?.textContent || "—";
+      const cls = vEl?.className || "";
+      return `<div class="health-row"><span>${esc(k)}</span><strong class="${esc(cls)}">${esc(v)}</strong></div>`;
+    });
+    return `<div class="flyout-head"><span>${esc(t("sidebar.health_title"))}</span></div><div class="flyout-health-body">${rows.join("")}</div>`;
+  };
+
+  const openFlyout = (triggerEl, html) => {
+    if (!isRailActive()) return;
+    cancelFlyoutClose();
+    flyoutEl.innerHTML = html;
+    positionFlyout(triggerEl);
+  };
+
+  flyoutEl.addEventListener("mouseenter", cancelFlyoutClose);
+  flyoutEl.addEventListener("mouseleave", () => scheduleFlyoutClose(150));
+  flyoutEl.addEventListener("click", (event) => {
+    const link = event.target.closest("a.flyout-link");
+    if (link) {
+      // 同页 hash 跳转（如 /runtime#logs / #storage）自动触发 tab 切换
+      const url = new URL(link.href, location.origin);
+      if (url.pathname === location.pathname && url.hash) {
+        location.hash = url.hash;
+        const tabName = url.hash.replace("#", "") || "status";
+        document.querySelector(`#rt-tabs [data-tab="${tabName}"]`)?.click();
+      }
+      hideFlyoutImmediate();
+    }
+  });
+
+  /* ---------- ② 折叠式侧边栏 + 双模式同步 ---------- */
+  const syncRailButtonLabel = () => {
+    if (!railBtn) return;
+    const rail = getRail();
+    const label = t(rail ? "sidebar.expand_rail" : "sidebar.collapse_rail");
+    railBtn.title = label;
+    railBtn.setAttribute("aria-label", label);
+    railBtn.setAttribute("aria-pressed", rail ? "true" : "false");
+  };
+
+  const syncUI = (instantIndicator = false) => {
     const mode = getMode();
     const hidden = mode === "docked" ? getDockedHidden() : !sidebar.classList.contains("open");
+    const rail = mode === "docked" && getRail();
     root.setAttribute("data-sidebar-mode", mode);
     root.setAttribute("data-sidebar-hidden", mode === "docked" && hidden ? "1" : "0");
+    root.setAttribute("data-sidebar-rail", rail ? "1" : "0");
     modeButtons.forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.sidebarModeBtn === mode);
     });
     if (toggleBtn) {
       toggleBtn.classList.toggle("active", !hidden);
     }
+    syncRailButtonLabel();
+    if (!rail) hideFlyoutImmediate();
+    requestAnimationFrame(() => syncIndicator(null, instantIndicator));
   };
 
   const openFloating = () => {
@@ -399,7 +585,7 @@ function initPortalSidebar() {
     cancelHide();
     if (!sidebar.classList.contains("open")) {
       sidebar.classList.add("open");
-      syncUI();
+      syncUI(true);
     }
   };
 
@@ -408,7 +594,7 @@ function initPortalSidebar() {
     if (withCooldown) suppressUntil = Date.now() + 360;
     if (sidebar.classList.contains("open")) {
       sidebar.classList.remove("open");
-      syncUI();
+      syncUI(false);
     }
   };
 
@@ -417,7 +603,7 @@ function initPortalSidebar() {
     cancelHide();
     hideTimer = setTimeout(() => {
       sidebar.classList.remove("open");
-      syncUI();
+      syncUI(false);
     }, delay);
   };
 
@@ -425,19 +611,28 @@ function initPortalSidebar() {
     const mode = nextMode === "docked" ? "docked" : "floating";
     localStorage.setItem(SIDEBAR_MODE_KEY, mode);
     cancelHide();
+    hideFlyoutImmediate();
     if (mode === "docked") {
       localStorage.setItem(SIDEBAR_HIDDEN_KEY, "0");
       sidebar.classList.remove("open");
     } else {
       sidebar.classList.add("open");
     }
-    syncUI();
+    syncUI(true);
     notifyLayoutResize();
   };
 
   const setDockedHidden = (hidden) => {
     localStorage.setItem(SIDEBAR_HIDDEN_KEY, hidden ? "1" : "0");
-    syncUI();
+    hideFlyoutImmediate();
+    syncUI(true);
+    notifyLayoutResize();
+  };
+
+  const setRail = (rail) => {
+    localStorage.setItem(SIDEBAR_RAIL_KEY, rail ? "1" : "0");
+    hideFlyoutImmediate();
+    syncUI(false);
     notifyLayoutResize();
   };
 
@@ -460,12 +655,268 @@ function initPortalSidebar() {
     }
   };
 
-  // 按钮绑定
+  /* ---------- ③ 手风琴菜单（grid-template-rows 0fr -> 1fr + 记忆 + 激活组必展） ---------- */
+  const readAccState = () => {
+    try {
+      return JSON.parse(localStorage.getItem(SIDEBAR_ACC_KEY) || "{}");
+    } catch {
+      return {};
+    }
+  };
+
+  const saveAccState = () => {
+    const map = {};
+    sidebar.querySelectorAll(".acc-group[data-group-id]").forEach((grp) => {
+      map[grp.dataset.groupId] = grp.classList.contains("is-open");
+    });
+    try {
+      localStorage.setItem(SIDEBAR_ACC_KEY, JSON.stringify(map));
+    } catch {}
+  };
+
+  const restoreAccordion = () => {
+    const saved = readAccState();
+    sidebar.querySelectorAll(".acc-group[data-group-id]").forEach((grp) => {
+      const id = grp.dataset.groupId;
+      const hasActive = Boolean(grp.querySelector(".portal-nav-item.active"));
+      const shouldOpen = hasActive ? true : saved[id] !== false;
+      grp.classList.toggle("is-open", shouldOpen);
+      const head = grp.querySelector(".acc-head");
+      if (head) head.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
+    });
+  };
+
+  /* ---------- ⑥ 拖拽排序（分组显式句柄拖拽 + 插入线 + Alt+↑/↓ 键盘微调 + 持久化） ---------- */
+  const restoreGroupOrder = () => {
+    if (!navGroup) return;
+    try {
+      const order = JSON.parse(localStorage.getItem(SIDEBAR_ORDER_KEY) || "[]");
+      if (!Array.isArray(order) || !order.length) return;
+      const byId = new Map();
+      navGroup.querySelectorAll(".acc-group[data-group-id]").forEach((g) => byId.set(g.dataset.groupId, g));
+      order.forEach((id) => {
+        const grp = byId.get(id);
+        if (grp) navGroup.appendChild(grp);
+      });
+    } catch {}
+  };
+
+  const saveGroupOrder = () => {
+    if (!navGroup) return;
+    const ids = [...navGroup.querySelectorAll(".acc-group[data-group-id]")].map((g) => g.dataset.groupId);
+    try {
+      localStorage.setItem(SIDEBAR_ORDER_KEY, JSON.stringify(ids));
+    } catch {}
+  };
+
+  restoreGroupOrder();
+  restoreAccordion();
+
+  if (navGroup) {
+    let draggedGroup = null;
+
+    const clearDropMarks = () => {
+      navGroup.querySelectorAll(".acc-group").forEach((g) => g.classList.remove("drop-before", "drop-after"));
+    };
+
+    navGroup.addEventListener("pointerdown", (event) => {
+      const handle = event.target.closest(".acc-drag-handle");
+      if (!handle) return;
+      const grp = handle.closest(".acc-group");
+      if (grp) grp.setAttribute("draggable", "true");
+    });
+
+    navGroup.addEventListener("pointerup", () => {
+      navGroup.querySelectorAll(".acc-group[draggable='true']").forEach((g) => g.setAttribute("draggable", "false"));
+    });
+
+    navGroup.addEventListener("dragstart", (event) => {
+      const grp = event.target.closest(".acc-group");
+      if (!grp || grp.getAttribute("draggable") !== "true") {
+        event.preventDefault();
+        return;
+      }
+      draggedGroup = grp;
+      grp.classList.add("is-dragging");
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", grp.dataset.groupId || "");
+      }
+    });
+
+    navGroup.addEventListener("dragover", (event) => {
+      if (!draggedGroup) return;
+      const target = event.target.closest(".acc-group");
+      if (!target || target === draggedGroup) {
+        clearDropMarks();
+        return;
+      }
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      clearDropMarks();
+      const rect = target.getBoundingClientRect();
+      const before = event.clientY < rect.top + rect.height / 2;
+      target.classList.add(before ? "drop-before" : "drop-after");
+    });
+
+    navGroup.addEventListener("dragleave", (event) => {
+      if (!navGroup.contains(event.relatedTarget)) clearDropMarks();
+    });
+
+    navGroup.addEventListener("drop", (event) => {
+      if (!draggedGroup) return;
+      const target = event.target.closest(".acc-group");
+      if (target && target !== draggedGroup) {
+        event.preventDefault();
+        const before = target.classList.contains("drop-before");
+        if (before) navGroup.insertBefore(draggedGroup, target);
+        else navGroup.insertBefore(draggedGroup, target.nextSibling);
+        saveGroupOrder();
+        requestAnimationFrame(() => syncIndicator(null, false));
+      }
+      clearDropMarks();
+    });
+
+    navGroup.addEventListener("dragend", () => {
+      if (draggedGroup) {
+        draggedGroup.classList.remove("is-dragging");
+        draggedGroup.setAttribute("draggable", "false");
+        draggedGroup = null;
+      }
+      clearDropMarks();
+      requestAnimationFrame(() => syncIndicator(null, false));
+    });
+
+    // 手风琴点击 + Alt+↑/↓ 键盘微调顺序
+    navGroup.addEventListener("click", (event) => {
+      if (event.target.closest(".acc-drag-handle")) {
+        event.preventDefault();
+        return;
+      }
+      const head = event.target.closest(".acc-head");
+      if (!head || isRailActive()) return;
+      const grp = head.closest(".acc-group");
+      if (!grp) return;
+      const nextOpen = !grp.classList.contains("is-open");
+      grp.classList.toggle("is-open", nextOpen);
+      head.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+      saveAccState();
+      requestAnimationFrame(() => syncIndicator(null, false));
+    });
+
+    navGroup.addEventListener("keydown", (event) => {
+      if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+      const grp = event.target.closest(".acc-group");
+      if (!grp) return;
+      event.preventDefault();
+      if (event.key === "ArrowUp" && grp.previousElementSibling?.classList.contains("acc-group")) {
+        navGroup.insertBefore(grp, grp.previousElementSibling);
+      } else if (event.key === "ArrowDown" && grp.nextElementSibling?.classList.contains("acc-group")) {
+        navGroup.insertBefore(grp.nextElementSibling, grp);
+      }
+      saveGroupOrder();
+      event.target.focus?.();
+      requestAnimationFrame(() => syncIndicator(null, false));
+    });
+
+    navGroup.addEventListener("transitionend", (event) => {
+      if (event.propertyName === "grid-template-rows") {
+        syncIndicator(null, false);
+      }
+    });
+
+    navGroup.addEventListener("scroll", () => syncIndicator(null, true), { passive: true });
+
+    // 悬停导航项：滑动指示器跟手预览 + 图标轨模式下右侧弹出浮出菜单
+    navGroup.querySelectorAll(".portal-nav-item").forEach((item) => {
+      item.addEventListener("mouseenter", () => {
+        syncIndicator(item, false);
+        if (isRailActive()) openFlyout(item, buildNavFlyoutHtml(item));
+      });
+      item.addEventListener("mouseleave", () => {
+        if (isRailActive()) scheduleFlyoutClose(150);
+      });
+      item.addEventListener("focus", () => {
+        syncIndicator(item, false);
+        if (isRailActive()) openFlyout(item, buildNavFlyoutHtml(item));
+      });
+    });
+
+    navGroup.addEventListener("mouseleave", () => {
+      syncIndicator(null, false);
+    });
+
+    if (window.ResizeObserver) {
+      const ro = new ResizeObserver(() => syncIndicator(null, true));
+      ro.observe(navGroup);
+    }
+  }
+
+  // 图标轨底部健康微章悬停/点击弹出 4 项运行概览
+  if (healthMiniBtn) {
+    healthMiniBtn.addEventListener("mouseenter", () => {
+      if (isRailActive()) openFlyout(healthMiniBtn, buildHealthFlyoutHtml());
+    });
+    healthMiniBtn.addEventListener("mouseleave", () => {
+      if (isRailActive()) scheduleFlyoutClose(150);
+    });
+    healthMiniBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (isRailActive()) openFlyout(healthMiniBtn, buildHealthFlyoutHtml());
+    });
+  }
+
+  /* ---------- ⑤ 拖拽调整宽度（Pointer Events + 双击复位默认宽度） ---------- */
+  if (resizer) {
+    let draggingW = false;
+    let startX = 0;
+    let startW = SIDEBAR_DEFAULT_W;
+
+    resizer.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || getMode() !== "docked" || getRail()) return;
+      event.preventDefault();
+      draggingW = true;
+      startX = event.clientX;
+      startW = sidebar.getBoundingClientRect().width;
+      resizer.setPointerCapture?.(event.pointerId);
+      resizer.classList.add("is-dragging");
+      document.body.classList.add("is-resizing-col");
+    });
+
+    resizer.addEventListener("pointermove", (event) => {
+      if (!draggingW) return;
+      const nextW = clampW(startW + (event.clientX - startX));
+      applySidebarWidth(nextW, false);
+    });
+
+    const endResize = (event) => {
+      if (!draggingW) return;
+      draggingW = false;
+      resizer.releasePointerCapture?.(event.pointerId);
+      resizer.classList.remove("is-dragging");
+      document.body.classList.remove("is-resizing-col");
+      const finalW = sidebar.getBoundingClientRect().width;
+      applySidebarWidth(finalW, true);
+      syncIndicator(null, true);
+      notifyLayoutResize();
+    };
+
+    resizer.addEventListener("pointerup", endResize);
+    resizer.addEventListener("pointercancel", endResize);
+    resizer.addEventListener("dblclick", () => {
+      applySidebarWidth(SIDEBAR_DEFAULT_W, true);
+      syncIndicator(null, false);
+      notifyLayoutResize();
+    });
+  }
+
+  // 顶部与模式按钮绑定
   modeButtons.forEach((btn) => {
     btn.addEventListener("click", () => setMode(btn.dataset.sidebarModeBtn));
   });
   toggleBtn?.addEventListener("click", toggleSidebar);
   hideBtn?.addEventListener("click", hideSidebar);
+  railBtn?.addEventListener("click", () => setRail(!getRail()));
 
   // 左边缘感应热区（悬浮模式滑出；内嵌已隐藏时点击一键恢复）
   if (edge) {
@@ -493,16 +944,27 @@ function initPortalSidebar() {
       openFloating();
     }
   });
+  window.addEventListener("resize", () => syncIndicator(null, true));
   document.addEventListener("mouseleave", () => scheduleHideFloating(160));
+  document.addEventListener("click", (event) => {
+    if (!flyoutEl.hidden && !flyoutEl.contains(event.target) && !sidebar.contains(event.target)) {
+      hideFlyoutImmediate();
+    }
+  });
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
+    if (!flyoutEl.hidden) {
+      hideFlyoutImmediate();
+      return;
+    }
     if (document.querySelector(".drawer-backdrop.open, .modal-backdrop.open")) return;
     if (getMode() === "floating" && sidebar.classList.contains("open")) {
       closeFloating(true);
     }
   });
 
-  syncUI();
+  onLangChange(syncRailButtonLabel);
+  syncUI(true);
 }
 
 let _clockTimer = null;
@@ -601,12 +1063,15 @@ async function pollConnHealth() {
         if (!sched.enabled) {
           sideSched.textContent = t("state.disabled_sched");
           sideSched.className = "warn";
+          syncSidebarHealthMini("warn");
         } else if (sched.last_error) {
           sideSched.textContent = t("state.error");
           sideSched.className = "danger";
+          syncSidebarHealthMini("danger");
         } else {
           sideSched.textContent = t("state.running");
           sideSched.className = "ok";
+          syncSidebarHealthMini("ok");
         }
       }
       const sideEnabled = $("side-enabled");
@@ -945,6 +1410,7 @@ window.SAMP = {
   applyTheme,
   onThemeChange,
   syncAlarmsFromStatus,
+  syncSidebarHealthMini,
   initChrome,
   api,
   validateFilterExpr,
