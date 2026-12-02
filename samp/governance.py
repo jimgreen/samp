@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -9,13 +10,17 @@ import logging
 import math
 import os
 import secrets
+import smtplib
 import sqlite3
+import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
@@ -40,12 +45,23 @@ DEFAULT_RETENTION: dict[str, Any] = {
     "interval_minutes": 60,  # 自动巡检周期（分钟）
 }
 
+ALERT_TEMPLATES = ("generic", "wecom", "dingtalk", "feishu", "email")
+
 DEFAULT_WEBHOOK: dict[str, Any] = {
     "enabled": False,
+    "template": "generic",  # generic | wecom | dingtalk | feishu | email
+    "title_prefix": "[SAMP告警]",
     "url": "",
     "secret": "",
     "timeout_seconds": 5,
     "custom_headers": {},
+    "smtp_host": "",
+    "smtp_port": 465,
+    "smtp_tls": True,
+    "smtp_user": "",
+    "smtp_password": "",
+    "smtp_from": "",
+    "smtp_to": "",
 }
 
 
@@ -73,6 +89,9 @@ def normalize_webhook_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     src = dict(DEFAULT_WEBHOOK)
     if isinstance(raw, dict):
         src.update(raw)
+    tmpl = str(src.get("template") or "generic").strip().lower()
+    if tmpl not in ALERT_TEMPLATES:
+        tmpl = "generic"
     headers_raw = src.get("custom_headers")
     headers: dict[str, str] = {}
     if isinstance(headers_raw, dict):
@@ -82,11 +101,130 @@ def normalize_webhook_config(raw: dict[str, Any] | None) -> dict[str, Any]:
                 headers[ks] = str(v)
     return {
         "enabled": bool(src.get("enabled", False)),
+        "template": tmpl,
+        "title_prefix": str(src.get("title_prefix") or "[SAMP告警]").strip() or "[SAMP告警]",
         "url": str(src.get("url") or "").strip(),
         "secret": str(src.get("secret") or "").strip(),
         "timeout_seconds": max(1, min(30, int(src.get("timeout_seconds") or 5))),
         "custom_headers": headers,
+        "smtp_host": str(src.get("smtp_host") or "").strip(),
+        "smtp_port": max(1, min(65535, int(src.get("smtp_port") or 465))),
+        "smtp_tls": bool(src.get("smtp_tls", True)),
+        "smtp_user": str(src.get("smtp_user") or "").strip(),
+        "smtp_password": str(src.get("smtp_password") or ""),
+        "smtp_from": str(src.get("smtp_from") or "").strip(),
+        "smtp_to": str(src.get("smtp_to") or "").strip(),
     }
+
+
+def detect_template_from_url(url: str, fallback: str = "generic") -> str:
+    """根据 Webhook URL 域名自动识别通道模板（用于单规则专属 Webhook 场景）。"""
+    low = (url or "").lower()
+    if "qyapi.weixin.qq.com" in low:
+        return "wecom"
+    if "oapi.dingtalk.com" in low:
+        return "dingtalk"
+    if "open.feishu.cn" in low or "open.larksuite.com" in low:
+        return "feishu"
+    return fallback if fallback in ("generic", "wecom", "dingtalk", "feishu") else "generic"
+
+
+def render_notification_payload(
+    template: str,
+    payload: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    now_ts: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """按选定通道模板渲染 Webhook 请求体与目标 URL（含钉钉/飞书官方加签）。"""
+    tmpl = template if template in ALERT_TEMPLATES else "generic"
+    url = str(cfg.get("url") or "")
+    secret = str(cfg.get("secret") or "")
+    prefix = str(cfg.get("title_prefix") or "[SAMP告警]")
+    event = str(payload.get("event") or "samp.threshold.alarm")
+    ts = int(payload.get("time") or (time.time() if now_ts is None else now_ts))
+    ts_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+    sev = str(payload.get("severity") or "warn").lower()
+    sev_cn = "严重" if sev == "critical" else "告警"
+    is_test = event == "samp.webhook.test"
+
+    if is_test:
+        title = f"{prefix} 通道连通性测试"
+        md_lines = [
+            f"### {title}",
+            f"- **模板通道**: `{tmpl}`",
+            f"- **测试时间**: `{ts_str}`",
+            f"- **说明**: {payload.get('message') or 'SAMP 推送通道连通性测试'}",
+        ]
+    else:
+        samp_name = payload.get("samp_name") or "-"
+        table = payload.get("table") or "-"
+        field = payload.get("field") or "-"
+        row_key = payload.get("row_key") or "-"
+        val = payload.get("value")
+        direction = payload.get("direction") or ""
+        bound = (
+            f"> 上限 {payload.get('max_value')}"
+            if direction == "high"
+            else f"< 下限 {payload.get('min_value')}"
+        )
+        title = f"{prefix} [{sev_cn}] {samp_name}.{field} 越限"
+        md_lines = [
+            f"### {title}",
+            f"- **级别**: `{sev_cn}`",
+            f"- **采样点 / 表**: `{samp_name}` / `{table}`",
+            f"- **对象 (row_key)**: `{row_key}`",
+            f"- **指标实测**: `{field} = {val}` ({bound})",
+            f"- **触发时间**: `{ts_str}`",
+        ]
+
+    if tmpl == "wecom":
+        color = "warning" if sev == "critical" else "info"
+        wecom_md = "\n".join(
+            [
+                f"## <font color=\"{color}\">{title}</font>",
+                *[f"> {ln[2:]}" if ln.startswith("- ") else ln for ln in md_lines[1:]],
+            ]
+        )
+        return url, {"msgtype": "markdown", "markdown": {"content": wecom_md}}
+
+    if tmpl == "dingtalk":
+        target_url = url
+        if secret and target_url:
+            ts_ms = str(int((now_ts if now_ts is not None else time.time()) * 1000))
+            sign_raw = f"{ts_ms}\n{secret}".encode("utf-8")
+            sign_b64 = base64.b64encode(hmac.new(secret.encode("utf-8"), sign_raw, hashlib.sha256).digest()).decode(
+                "ascii"
+            )
+            sep = "&" if "?" in target_url else "?"
+            target_url = f"{target_url}{sep}timestamp={ts_ms}&sign={urllib.parse.quote_plus(sign_b64)}"
+        return target_url, {"msgtype": "markdown", "markdown": {"title": title, "text": "\n\n".join(md_lines)}}
+
+    if tmpl == "feishu":
+        card_body = {
+            "msg_type": "interactive",
+            "card": {
+                "header": {
+                    "template": "red" if sev == "critical" else ("blue" if is_test else "orange"),
+                    "title": {"tag": "plain_text", "content": title},
+                },
+                "elements": [
+                    {
+                        "tag": "markdown",
+                        "content": "\n".join(md_lines[1:]),
+                    }
+                ],
+            },
+        }
+        if secret:
+            ts_s = str(int(now_ts if now_ts is not None else time.time()))
+            string_to_sign = f"{ts_s}\n{secret}".encode("utf-8")
+            sign_b64 = base64.b64encode(hmac.new(string_to_sign, b"", hashlib.sha256).digest()).decode("ascii")
+            card_body["timestamp"] = ts_s
+            card_body["sign"] = sign_b64
+        return url, card_body
+
+    return url, dict(payload)
 
 
 def normalize_threshold_rules(raw_rules: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -410,10 +548,17 @@ class ThresholdEngine:
 
     def save_webhook_config(self, raw: dict[str, Any]) -> dict[str, Any]:
         cfg = normalize_webhook_config(raw)
-        if cfg["enabled"] and not cfg["url"]:
-            raise ValueError("启用 Webhook 推送时必须填写回调 URL")
-        if cfg["url"] and not (cfg["url"].startswith("http://") or cfg["url"].startswith("https://")):
-            raise ValueError("Webhook URL 必须以 http:// 或 https:// 开头")
+        if cfg["template"] == "email":
+            if cfg["enabled"]:
+                if not cfg["smtp_host"]:
+                    raise ValueError("启用邮件通知时必须填写 SMTP 服务器地址")
+                if not cfg["smtp_to"]:
+                    raise ValueError("启用邮件通知时必须填写收件人邮箱")
+        else:
+            if cfg["enabled"] and not cfg["url"]:
+                raise ValueError("启用 Webhook 推送时必须填写回调 URL")
+            if cfg["url"] and not (cfg["url"].startswith("http://") or cfg["url"].startswith("https://")):
+                raise ValueError("Webhook URL 必须以 http:// 或 https:// 开头")
         self.runtime_store.set_setting(WEBHOOK_KEY, cfg)
         return cfg
 
@@ -434,8 +579,85 @@ class ThresholdEngine:
         except (TypeError, ValueError):
             return None
 
+    def _send_email_sync(self, payload: dict[str, Any], cfg: dict[str, Any]) -> tuple[bool, str]:
+        host = str(cfg.get("smtp_host") or "").strip()
+        port = int(cfg.get("smtp_port") or 465)
+        use_tls = bool(cfg.get("smtp_tls", True))
+        user = str(cfg.get("smtp_user") or "").strip()
+        password = str(cfg.get("smtp_password") or "")
+        sender = str(cfg.get("smtp_from") or user or "samp@localhost").strip()
+        recipients = [r.strip() for r in str(cfg.get("smtp_to") or "").replace(";", ",").split(",") if r.strip()]
+        if not host or not recipients:
+            return False, "SMTP 服务器或收件人未配置"
+
+        prefix = str(cfg.get("title_prefix") or "[SAMP告警]")
+        is_test = payload.get("event") == "samp.webhook.test"
+        ts = int(payload.get("time") or time.time())
+        ts_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        sev = str(payload.get("severity") or "warn").lower()
+        sev_cn = "严重" if sev == "critical" else "告警"
+        subject = (
+            f"{prefix} 邮件通知连通性测试"
+            if is_test
+            else f"{prefix} [{sev_cn}] {payload.get('samp_name', '')}.{payload.get('field', '')} 越限"
+        )
+        text_body = (
+            f"{subject}\n时间: {ts_str}\n详情: {payload.get('message', '')}\n"
+            if is_test
+            else (
+                f"{subject}\n"
+                f"时间: {ts_str}\n"
+                f"采样点: {payload.get('samp_name')} ({payload.get('table')})\n"
+                f"对象(row_key): {payload.get('row_key')}\n"
+                f"实测值: {payload.get('field')} = {payload.get('value')}\n"
+                f"阈值: min={payload.get('min_value')} / max={payload.get('max_value')}\n"
+                f"详情: {payload.get('message')}\n"
+            )
+        )
+        accent = "#DC2626" if sev == "critical" else ("#2563EB" if is_test else "#D97706")
+        html_body = (
+            f"<html><body style='font-family:Microsoft YaHei,sans-serif;font-size:13px;color:#0F172A'>"
+            f"<div style='border-left:4px solid {accent};padding:10px 14px;background:#F8FAFC;border-radius:6px'>"
+            f"<h3 style='margin:0 0 8px;color:{accent}'>{subject}</h3>"
+            f"<p style='margin:4px 0'><strong>时间：</strong>{ts_str}</p>"
+            f"<p style='margin:4px 0'><strong>详情：</strong>{payload.get('message', '')}</p>"
+            f"</div></body></html>"
+        )
+
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg["To"] = ", ".join(recipients)
+        msg.set_content(text_body)
+        msg.add_alternative(html_body, subtype="html")
+
+        timeout = float(cfg.get("timeout_seconds") or 5)
+        try:
+            if use_tls and port == 465:
+                ctx = ssl.create_default_context()
+                with smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx) as server:
+                    if user:
+                        server.login(user, password)
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP(host, port, timeout=timeout) as server:
+                    if use_tls:
+                        server.starttls(context=ssl.create_default_context())
+                    if user:
+                        server.login(user, password)
+                    server.send_message(msg)
+            return True, f"SMTP OK -> {','.join(recipients)}"
+        except Exception as exc:
+            return False, f"SMTP 失败: {exc}"
+
     def _send_webhook_sync(self, url: str, payload: dict[str, Any], cfg: dict[str, Any]) -> tuple[bool, str]:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        tmpl = str(cfg.get("template") or "generic").lower()
+        if tmpl == "email" and not url:
+            return self._send_email_sync(payload, cfg)
+        eff_tmpl = detect_template_from_url(url, fallback=tmpl) if url != cfg.get("url") else tmpl
+        eff_cfg = {**cfg, "url": url}
+        target_url, rendered = render_notification_payload(eff_tmpl, payload, eff_cfg)
+        body = json.dumps(rendered, ensure_ascii=False).encode("utf-8")
         headers = {
             "Content-Type": "application/json; charset=utf-8",
             "User-Agent": "SAMP-Webhook/0.2.0",
@@ -443,46 +665,51 @@ class ThresholdEngine:
         for k, v in (cfg.get("custom_headers") or {}).items():
             headers[k] = v
         secret = str(cfg.get("secret") or "")
-        if secret:
+        if secret and eff_tmpl == "generic":
             sig = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
             headers["X-SAMP-Signature"] = f"sha256={sig}"
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
         timeout = float(cfg.get("timeout_seconds") or 5)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 code = int(getattr(resp, "status", 200))
                 resp_text = resp.read(256).decode("utf-8", errors="replace").strip()
-                return 200 <= code < 300, f"HTTP {code} {resp_text}".strip()
+                return 200 <= code < 300, f"[{eff_tmpl}] HTTP {code} {resp_text}".strip()
         except urllib.error.HTTPError as exc:
             err_body = ""
             try:
                 err_body = exc.read(200).decode("utf-8", errors="replace").strip()
             except Exception:
                 pass
-            return False, f"HTTP {exc.code} {err_body}".strip()
+            return False, f"[{eff_tmpl}] HTTP {exc.code} {err_body}".strip()
         except Exception as exc:
-            return False, str(exc)
+            return False, f"[{eff_tmpl}] {exc}"
 
     def _dispatch_webhook_async(self, alarm_id: int, url: str, payload: dict[str, Any], cfg: dict[str, Any]) -> None:
         def _worker() -> None:
             ok, detail = self._send_webhook_sync(url, payload, cfg)
             self.runtime_store.update_alarm_webhook_status(alarm_id, "ok" if ok else "error", detail)
             if not ok:
-                LOGGER.warning("阈值告警 #%s Webhook 推送失败 (%s): %s", alarm_id, url, detail)
+                LOGGER.warning("阈值告警 #%s 推送失败 (%s): %s", alarm_id, url or cfg.get("template"), detail)
 
         self._pool.submit(_worker)
 
     def test_webhook(self, override_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         cfg = normalize_webhook_config(override_cfg) if override_cfg is not None else self.get_webhook_config()
-        if not cfg["url"]:
-            raise ValueError("请先填写 Webhook 回调 URL")
         payload = {
             "event": "samp.webhook.test",
             "time": int(time.time()),
             "message": "SAMP 阈值越限推送通道连通性测试",
         }
+        if cfg["template"] == "email":
+            if not cfg["smtp_host"] or not cfg["smtp_to"]:
+                raise ValueError("请先填写 SMTP 服务器和收件人邮箱")
+            ok, detail = self._send_email_sync(payload, cfg)
+            return {"ok": ok, "template": "email", "target": cfg["smtp_to"], "detail": detail}
+        if not cfg["url"]:
+            raise ValueError("请先填写 Webhook 回调 URL")
         ok, detail = self._send_webhook_sync(cfg["url"], payload, cfg)
-        return {"ok": ok, "url": cfg["url"], "detail": detail}
+        return {"ok": ok, "template": cfg["template"], "url": cfg["url"], "detail": detail}
 
     def evaluate_and_push(
         self,
@@ -514,8 +741,13 @@ class ThresholdEngine:
                 cooldown = int(rule.get("cooldown_seconds") or 0)
                 severity = str(rule.get("severity") or "warn")
                 target_url = str(rule.get("webhook_url") or "").strip()
-                if not target_url and global_wh.get("enabled") and global_wh.get("url"):
-                    target_url = str(global_wh["url"])
+                use_email = False
+                if not target_url and global_wh.get("enabled"):
+                    if global_wh.get("template") == "email" and global_wh.get("smtp_host") and global_wh.get("smtp_to"):
+                        use_email = True
+                    elif global_wh.get("url"):
+                        target_url = str(global_wh["url"])
+                will_notify = bool(target_url or use_email)
 
                 for row_key, values in rows:
                     if field not in values:
@@ -560,12 +792,12 @@ class ThresholdEngine:
                         direction=direction,
                         severity=severity,
                         message=msg,
-                        webhook_status="pending" if target_url else "skip",
-                        webhook_detail="" if target_url else "未启用 Webhook",
+                        webhook_status="pending" if will_notify else "skip",
+                        webhook_detail="" if will_notify else "未启用通知通道",
                     )
                     triggered.append(alarm)
 
-                    if target_url:
+                    if will_notify:
                         payload = {
                             "event": "samp.threshold.alarm",
                             "alarm_id": alarm["id"],
@@ -582,7 +814,12 @@ class ThresholdEngine:
                             "severity": severity,
                             "message": msg,
                         }
-                        self._dispatch_webhook_async(int(alarm["id"]), target_url, payload, global_wh)
+                        self._dispatch_webhook_async(
+                            int(alarm["id"]),
+                            "" if use_email else target_url,
+                            payload,
+                            global_wh,
+                        )
 
         return triggered
 

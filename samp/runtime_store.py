@@ -164,6 +164,22 @@ class RuntimeStore:
                 )
                 """
             )
+            # 多节点边缘汇聚：已注册的边缘工控机 SAMP 节点清单
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS edge_nodes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    base_url TEXT NOT NULL,
+                    group_name TEXT NOT NULL DEFAULT '默认站区',
+                    api_token TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    timeout_seconds REAL NOT NULL DEFAULT 3.0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
 
     def try_claim_scheduler(
         self,
@@ -651,3 +667,80 @@ class RuntimeStore:
     def clear_admin_sessions(self) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM admin_sessions")
+
+    # ===================== 多节点边缘汇聚节点管理 =====================
+
+    @staticmethod
+    def _row_to_edge_node(row: sqlite3.Row, include_secret: bool = False) -> dict[str, Any]:
+        d = dict(row)
+        token = str(d.pop("api_token", "") or "")
+        d["enabled"] = bool(d.get("enabled", 1))
+        d["timeout_seconds"] = float(d.get("timeout_seconds") or 3.0)
+        d["has_token"] = bool(token)
+        if include_secret:
+            d["api_token"] = token
+        return d
+
+    def list_edge_nodes(self, include_secret: bool = False) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM edge_nodes ORDER BY group_name, id").fetchall()
+        return [self._row_to_edge_node(r, include_secret=include_secret) for r in rows]
+
+    def get_edge_node(self, node_id: int, include_secret: bool = False) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM edge_nodes WHERE id=?", (int(node_id),)).fetchone()
+        return self._row_to_edge_node(row, include_secret=include_secret) if row else None
+
+    def upsert_edge_node(
+        self,
+        *,
+        name: str,
+        base_url: str,
+        group_name: str = "默认站区",
+        api_token: str | None = None,
+        enabled: bool = True,
+        timeout_seconds: float = 3.0,
+        node_id: int | None = None,
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        clean_name = name.strip()
+        clean_url = base_url.strip().rstrip("/")
+        clean_group = group_name.strip() or "默认站区"
+        safe_timeout = max(1.0, min(15.0, float(timeout_seconds or 3.0)))
+        if not clean_name:
+            raise ValueError("边缘节点名称不能为空")
+        if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+            raise ValueError("边缘节点地址必须以 http:// 或 https:// 开头")
+
+        with self._lock, self._connect() as conn:
+            if node_id is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO edge_nodes(name, base_url, group_name, api_token, enabled, timeout_seconds, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (clean_name, clean_url, clean_group, str(api_token or ""), int(bool(enabled)), safe_timeout, now, now),
+                )
+                saved_id = int(cur.lastrowid)
+            else:
+                existing = conn.execute("SELECT api_token FROM edge_nodes WHERE id=?", (int(node_id),)).fetchone()
+                if existing is None:
+                    raise KeyError(f"边缘节点 #{node_id} 不存在")
+                eff_token = str(existing["api_token"] or "") if api_token is None else str(api_token)
+                conn.execute(
+                    """
+                    UPDATE edge_nodes
+                    SET name=?, base_url=?, group_name=?, api_token=?, enabled=?, timeout_seconds=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (clean_name, clean_url, clean_group, eff_token, int(bool(enabled)), safe_timeout, now, int(node_id)),
+                )
+                saved_id = int(node_id)
+        node = self.get_edge_node(saved_id)
+        assert node is not None
+        return node
+
+    def delete_edge_node(self, node_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM edge_nodes WHERE id=?", (int(node_id),))
+            return cur.rowcount > 0

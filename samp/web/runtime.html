@@ -129,6 +129,10 @@
                 <span class="nav-icon-slot"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg></span>
                 <span class="nav-label" data-i18n="nav.dashboard">大屏主画面</span>
               </a>
+              <a class="portal-nav-item" href="/fleet">
+                <span class="nav-icon-slot"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5V12m0 0L6.8 17.2M12 12l5.2 5.2"/></svg></span>
+                <span class="nav-label" data-i18n="nav.fleet">多节点汇聚</span>
+              </a>
             </div>
           </div>
         </div>
@@ -365,11 +369,26 @@
         </table>
       </div>
 
-      <!-- Tab 4 顶部：Webhook 主动推送配置条 -->
+      <!-- Tab 4 顶部：模板化告警通知配置条（通用 JSON / 企业微信 / 钉钉 / 飞书 / 邮件 SMTP） -->
       <div class="policy-bar hidden" id="webhook-bar">
-        <label class="policy-check"><input type="checkbox" id="wh-enabled"><span data-i18n="rt.wh_enable">Webhook 推送</span></label>
+        <label class="policy-check"><input type="checkbox" id="wh-enabled"><span data-i18n="rt.wh_enable">主动推送</span></label>
+        <select id="wh-template" class="select-ctrl ctrl-sm">
+          <option value="generic" data-i18n="rt.wh_tmpl_generic">通用 JSON</option>
+          <option value="wecom" data-i18n="rt.wh_tmpl_wecom">企业微信</option>
+          <option value="dingtalk" data-i18n="rt.wh_tmpl_dingtalk">钉钉机器人</option>
+          <option value="feishu" data-i18n="rt.wh_tmpl_feishu">飞书卡片</option>
+          <option value="email" data-i18n="rt.wh_tmpl_email">邮件 SMTP</option>
+        </select>
+        <input type="text" id="wh-prefix" class="ctrl ctrl-sm ctrl-prefix" data-i18n-placeholder="rt.wh_prefix_ph" placeholder="标题前缀" value="[SAMP告警]">
         <input type="url" id="wh-url" class="ctrl ctrl-sm ctrl-url mono" data-i18n-placeholder="rt.wh_url_ph" placeholder="https://hooks.example.com/samp">
         <input type="password" id="wh-secret" class="ctrl ctrl-sm ctrl-secret mono" data-i18n-placeholder="rt.wh_secret_ph" placeholder="签名密钥(可选)">
+        <input type="text" id="wh-smtp-host" class="ctrl ctrl-sm ctrl-smtp-host mono hidden" data-i18n-placeholder="rt.smtp_host_ph" placeholder="SMTP 服务器">
+        <input type="number" id="wh-smtp-port" min="1" max="65535" class="ctrl ctrl-sm ctrl-smtp-port mono hidden" data-i18n-placeholder="rt.smtp_port_ph" placeholder="端口" value="465">
+        <label class="policy-check hidden" id="wh-smtp-tls-wrap"><input type="checkbox" id="wh-smtp-tls" checked><span data-i18n="rt.smtp_tls">TLS</span></label>
+        <input type="text" id="wh-smtp-user" class="ctrl ctrl-sm ctrl-secret mono hidden" data-i18n-placeholder="rt.smtp_user_ph" placeholder="账号">
+        <input type="password" id="wh-smtp-pass" class="ctrl ctrl-sm ctrl-secret mono hidden" data-i18n-placeholder="rt.smtp_pass_ph" placeholder="授权码/口令">
+        <input type="text" id="wh-smtp-to" class="ctrl ctrl-sm ctrl-smtp-to mono hidden" data-i18n-placeholder="rt.smtp_to_ph" placeholder="收件人(逗号分隔)">
+        <span class="policy-sep" aria-hidden="true"></span>
         <button type="button" id="btn-wh-save" class="btn xs primary" data-i18n="action.save">保存</button>
         <button type="button" id="btn-wh-test" class="btn xs" data-i18n="rt.wh_test">测试推送</button>
         <button type="button" id="btn-alarms-ack-all" class="btn xs" data-i18n="alarm.ack_all">全部确认</button>

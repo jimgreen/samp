@@ -1251,6 +1251,7 @@ python -m samp.sampler --root-dir D:\plant_rtdb --poll-seconds 0.5 --max-workers
             <thead><tr><th>网址路径</th><th>打开后是什么</th></tr></thead>
             <tbody>
               <tr><td><code>/</code> 或 <code>/dashboard</code></td><td>监控大屏（默认首页）</td></tr>
+              <tr><td><code>/fleet</code></td><td>多节点边缘汇聚中心（跨站聚合多台边缘工控机的运行状态、采样故障与越限告警）</td></tr>
               <tr><td><code>/definitions</code></td><td>采样定义工作台（建点、改过滤、整表批量建点）</td></tr>
               <tr><td><code>/runtime</code></td><td>运行监控中心（看状态、查报错日志、透视和清理结果库）</td></tr>
               <tr><td><code>/query</code></td><td>历史查询分析（画趋势图、看数据表、快照对比、导出 PNG/CSV）</td></tr>
@@ -1456,10 +1457,10 @@ python -m samp.sampler --root-dir D:\plant_rtdb --poll-seconds 0.5 --max-workers
           <li><strong>滚动归档与保留期策略</strong>：结果库页顶部提供紧凑策略条（按「清理策略 | 冷备 | 操作」三段排布），支持按保留天数、总容量上限（MB）、保护当年、仅清孤儿、以及在线热冷备（基于 <code>sqlite3.backup()</code>，支持复制或移动至共享/归档目录）。执行前可先点 <code>试跑</code> 预览影响清单，每次执行都会留存审计明细，点 <code>执行记录</code> 随时查阅。</li>
         </ul>
 
-        <h3>8.4 越限告警与 Webhook 主动推送（<code>/runtime#alarms</code>）</h3>
+        <h3>8.4 越限告警与模板化主动通知（<code>/runtime#alarms</code>）</h3>
         <p>当采样点配置了阈值规则后，落盘发现实测值突破上下限会自动进入 <strong>越限告警</strong> 页签与顶栏红点抽屉，并在监控大屏右侧第 4 榜单实时亮灯：</p>
         <ul>
-          <li><strong>全局 Webhook 与签名校验</strong>：页签顶部可直接开关全局 Webhook、填写回调地址和可选 HMAC-SHA256 签名密钥，点 <code>测试推送</code> 立即验通；单条规则也可填专属 Webhook 覆盖全局地址。</li>
+          <li><strong>5 种内置通知模板</strong>：页签顶部可通过下拉直接选择 <code>通用 JSON</code>、<code>企业微信</code>（Markdown 卡片）、<code>钉钉机器人</code>（自动 HMAC-SHA256 加签）、<code>飞书卡片</code>（红/橙交互卡片 + 加签）或 <code>邮件 SMTP</code>（支持 TLS、纯文本 + HTML 卡片与多收件人），点 <code>测试推送</code> 立即验通；单条规则也可填专属 Webhook 覆盖全局地址并自动按域名匹配模板。</li>
           <li><strong>精准筛选与一键复盘</strong>：支持按「全部状态 / 仅未确认」和「按采样点」筛选告警流水；点行尾折线图标会直接带上该测点、越限字段与上下限参考线跳转 <code>/query</code> 复盘曲线，处理完点 <code>确认</code> 或 <code>全部确认</code> 消警。</li>
         </ul>
       </section>
@@ -1476,9 +1477,9 @@ python -m samp.sampler --root-dir D:\plant_rtdb --poll-seconds 0.5 --max-workers
         <h3>9.1 顶部工具栏怎么配合用？</h3>
         <ul>
           <li><strong>选点和选表</strong>：选完采样点后，如果是一库多表，右边会自动多出子表下拉；再往右的 <code>全部 row_key</code> 可以点开勾选只看某 1 台或几台设备。</li>
-          <li><strong>快捷时间窗</strong>：日常直接点 <code>15m / 1h / 今日 / 24h / 7d</code> 就行，跨度大的时候系统默认开着 <code>均值聚合</code> 防止几万个点把浏览器卡住；要盯细小毛刺就切 <code>原始点</code>。</li>
+          <li><strong>快捷时间窗与大表保护</strong>：日常直接点 <code>15m / 1h / 今日 / 24h / 7d</code> 就行，跨度大的时候系统默认开着 <code>均值聚合</code> 防止几万个点把浏览器卡住；如果某张记录表里有成千上万个不同 <code>row_key</code>，曲线默认只绘制前 24 条（顶部显示 <code>Top 24 row_key</code> 提示）并仅拉取数值列，需要看特定对象时在 <code>全部 row_key</code> 下拉里精准勾选即可。</li>
           <li><strong>时刻快照与「对比上一时刻」</strong>：想看某个准确秒数所有设备的完整断面，在第二行「全部时刻」里选中那一秒，再勾上 <code>对比上一时刻</code>，表格会直接高亮标出相对前一刻发生数值变化的单元格。</li>
-          <li><strong>三种视图与导出</strong>：默认 <code>图+表</code>，看长表切 <code>仅整表</code>，大屏看波形切 <code>仅曲线</code>（纯曲线模式下「对比上一时刻」自动置灰）；<code>导出 CSV</code> 走后端流式输出，数据再多也不容易把内存撑爆。</li>
+          <li><strong>三种视图与多格式导出</strong>：默认 <code>图+表</code>，看长表切 <code>仅整表</code>，大屏看波形切 <code>仅曲线</code>（纯曲线模式下「对比上一时刻」自动置灰）；点 <code>导出 ▾</code> 可一键输出 <strong>CSV（UTF-8 BOM 流式）</strong>、<strong>Excel 多工作表（<code>.xlsx</code>，含「概要」+ 全部采集项分 Sheet，离线零依赖可用）</strong>或 <strong>Apache Parquet（<code>.parquet</code>，标准列式格式直连 BI/算法分析）</strong>。</li>
         </ul>
 
         <h3>9.2 画布上好用的交互操作</h3>
@@ -1594,13 +1595,14 @@ curl -X POST "http://127.0.0.1:8877/api/trigger/%E5%BC%80%E5%85%B3%E5%8F%98%E4%B
               <tr><td rowspan="4">历史查询</td><td><code>GET /api/query/{samp_id}</code></td><td>分页查历史明细或单时刻快照（支持 <code>start/end/table/row_keys/fields/order/limit/offset</code>）。</td></tr>
               <tr><td><code>GET /api/query/{samp_id}/series</code></td><td>拉趋势曲线序列与统计值（支持 <code>avg/raw/max/min/last</code> 聚合）。</td></tr>
               <tr><td><code>GET /api/query/{samp_id}/times</code> · <code>/keys</code></td><td>查时间范围内已有的采样时刻列表和全部 <code>row_key</code> 候选集。</td></tr>
-              <tr><td><code>GET /api/query/{samp_id}/export</code></td><td>流式导出 UTF-8 BOM CSV 文件。</td></tr>
+              <tr><td><code>GET /api/query/{samp_id}/export</code> · <code>/api/export/formats</code></td><td>导出 <code>csv</code>（流式 UTF-8 BOM）、<code>xlsx</code>（多工作表）或 <code>parquet</code>（列式），并查询导出引擎能力。</td></tr>
               <tr><td rowspan="4">监控与存储</td><td><code>GET /api/status</code> · <code>GET /api/health</code></td><td>拿大屏汇总快照、各点运行状态以及健康探针结果。</td></tr>
               <tr><td><code>GET /api/runtime/logs</code></td><td>分页拉执行日志（加 <code>only_failed=true</code> 只看失败）。</td></tr>
               <tr><td><code>GET /api/storage/databases</code></td><td>列出全部历史结果库、RTDB 状态、孤儿标记和大小。</td></tr>
               <tr><td><code>GET /api/storage/inspect</code> · <code>POST /vacuum</code> · <code>DELETE</code></td><td>结果库在线透视、执行 <code>VACUUM</code> 压缩、按相对路径删除库。</td></tr>
-              <tr><td rowspan="3">治理与安全</td><td><code>GET / PUT /api/settings/retention</code> · <code>POST /api/retention/run</code> · <code>GET /logs</code></td><td>读写滚动归档保留期策略、试跑或立即执行冷备/清理、查审计日志。</td></tr>
-              <tr><td><code>GET / PUT /api/settings/webhook</code> · <code>POST /test</code> · <code>GET /api/alarms/thresholds</code></td><td>配置与测试 Webhook 主动推送、筛选和确认阈值越限告警记录。</td></tr>
+              <tr><td rowspan="4">治理与安全</td><td><code>GET / PUT /api/settings/retention</code> · <code>POST /api/retention/run</code> · <code>GET /logs</code></td><td>读写滚动归档保留期策略、试跑或立即执行冷备/清理、查审计日志。</td></tr>
+              <tr><td><code>GET / PUT /api/settings/webhook</code> · <code>POST /test</code> · <code>GET /api/alarms/thresholds</code></td><td>配置与测试 5 模板告警通知（JSON/企微/钉钉/飞书/邮件 SMTP）、筛选和确认越限告警。</td></tr>
+              <tr><td><code>GET / POST / PUT / DELETE /api/fleet/nodes</code> · <code>GET /api/fleet/overview</code></td><td>管理多台边缘工控机节点、并发聚合跨站状态/越限告警并支持中心远程消警。</td></tr>
               <tr><td><code>GET /api/auth/status</code> · <code>POST /login</code> · <code>/logout</code> · <code>PUT /config</code></td><td>查询只读/管理员态、口令登录（Cookie 持久化会话）、登出与在线启停保护。</td></tr>
               <tr><td rowspan="2">软件说明书</td><td><code>GET /manual</code></td><td>在线打开本图文说明书。</td></tr>
               <tr><td><code>GET /manual/download/html</code> · <code>/pdf</code></td><td>下载离线 HTML 或 A4 PDF 附件。</td></tr>
@@ -1691,7 +1693,7 @@ print("总行数:", data["total_rows"], "涉及数据表:", data["tables"])</cod
 
         <div class="callout ok">
           <strong>几条现场攒下来的实用经验：</strong>
-          ① 1 秒～5 秒的高频点老老实实用默认按年分库，别全塞进单个不分年库里；② 一次查超过 7 天数据时先保持「均值聚合」，找到异常时间段后再拉框放大、切回「原始点」细看；③ 同一个配电房里周期一样的几张表，合并成「一库多表」比散成十几个小文件好管理得多。
+          ① 1 秒～5 秒的高频点老老实实用默认按年分库，别全塞进单个不分年库里；② 面对百万行级大结果库，SAMP 已内置主键 B-Tree 跳跃扫描（时刻快照）、200 行窗口采样（源表预览）、目录指纹缓存和曲线 <code>Top 24 row_key</code> 上限保护；对事件记录类高基数表，建议配合过滤条件或先在查询页筛出具体 <code>row_key</code> 再拉长周期原始点；③ 同一个配电房里周期一样的几张表，合并成「一库多表」比散成十几个小文件好管理得多。
         </div>
       </section>
 
@@ -1746,6 +1748,7 @@ print("总行数:", data["total_rows"], "涉及数据表:", data["tables"])</cod
           <li><strong>调度覆盖常见工况</strong>：周期整点对齐、按日/按周定点、外部数据库标志位自动复位、同步/异步 REST API 触发这几类现场真正在用的方式全都打通，并支持 Web 与后台采集拆进程独立运行。</li>
           <li><strong>看图查数与运维够顺手</strong>：跨年拼库查询、同轴/归一化/分轨切换、上下限参考线、时刻快照对比上一刻、流式 CSV 与高清 PNG 导出，再加上在线结果库透视、VACUUM 压缩、孤儿库清理和全局异常亮灯，日常排障基本不用离开浏览器。</li>
           <li><strong>生产治理与安全闭环已齐备</strong>：滚动归档与保留期策略（支持在线热冷备、按天数/容量自动清理、试跑与审计记录）、采样落盘即时阈值越限告警与 HMAC 签名 Webhook 回调、以及可选只读/管理员口令开关（SQLite 持久化会话）均已前后端打通落地，值班公共大屏免登录放手看，敏感写操作自动拦检。</li>
+          <li><strong>多节点汇聚、多格式导出与模板化通知全面打通</strong>：新增 <code>/fleet</code> 多节点边缘汇聚中心，并发聚合多台工控机状态、延迟与跨站越限告警并支持远程一键消警；查询页支持 CSV / Excel 多工作表（<code>.xlsx</code>）/ Apache Parquet（<code>.parquet</code>）离线零依赖导出；通知通道在通用 JSON 基础上内置企业微信、钉钉（自动加签）、飞书交互卡片（自动加签）与 SMTP 邮件模板。</li>
           <li><strong>离线交付体验完整</strong>：前后端零外网依赖，配套本图文说明书已直接挂在网站顶栏和侧栏里，随时可以下载单文件 HTML 或 A4 PDF 发给业主和运维交接。</li>
         </ul>
 
@@ -1761,9 +1764,9 @@ print("总行数:", data["total_rows"], "涉及数据表:", data["tables"])</cod
 
         <h3>14.3 后续值得继续打磨的方向</h3>
         <ul>
-          <li><strong>多节点边缘汇聚视图</strong>：支持在一台中心监控页里聚合查看多台边缘工控机上的 SAMP 运行状态与越限告警，方便跨站统一值班。</li>
-          <li><strong>更多数据交换格式</strong>：在现有 CSV 和原生 SQLite 之外，按需补充 Parquet / Excel 多工作表导出，方便直接对接 BI 与算法离线分析。</li>
-          <li><strong>告警通知模板化</strong>：在通用 JSON Webhook 基础上，内置企业微信、钉钉、飞书与邮件常见消息模板，进一步降低现场集成成本。</li>
+          <li><strong>跨站历史数据联邦查询</strong>：在现有 <code>/fleet</code> 跨站状态与告警汇聚基础上，进一步支持在中心页跨多台边缘节点合并检索同一类设备的历史趋势曲线。</li>
+          <li><strong>告警收敛与升级策略</strong>：支持按设备/站区做多条告警合并静默，以及超时未确认自动升级通知到值班负责人。</li>
+          <li><strong>更多工业源适配器</strong>：在 SQLite RTDB 之外，按需扩展 Modbus / OPC-UA / MQTT 轻量直采插件。</li>
         </ul>
         <div class="callout">
           <strong>写在最后：</strong>SAMP 一直坚持「够轻、够稳、打开就能用」的思路。希望这本带 38 张实拍图的手册能帮您在现场少踩坑、快排查；如果使用中遇到新工况或新需求，欢迎结合运行监控日志和 <code>/docs</code> 接口反馈迭代。

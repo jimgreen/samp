@@ -1718,6 +1718,371 @@ def test_review_fixes_batch_delete_session_persistence_archive_overlap_and_dashb
     assert "/api/sample/all" in dash_src
 
 
+def test_notification_templates_wecom_dingtalk_feishu_and_smtp_email(tmp_path, monkeypatch):
+    """验证企业微信/钉钉(含加签)/飞书(含加签)/邮件SMTP四种告警模板渲染、配置与发送。"""
+    import smtplib
+    from samp.governance import detect_template_from_url, render_notification_payload
+
+    alarm_evt = {
+        "event": "samp.threshold.alarm",
+        "time": 1700000100,
+        "samp_name": "bus_a",
+        "table": "meter",
+        "field": "voltage",
+        "row_key": "M1",
+        "value": 245.5,
+        "min_value": 210.0,
+        "max_value": 235.0,
+        "direction": "high",
+        "severity": "critical",
+        "message": "bus_a [meter] voltage=245.5 (> 上限 235.0)",
+    }
+
+    # 1. 企业微信 Markdown
+    u_wc, p_wc = render_notification_payload(
+        "wecom", alarm_evt, {"url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1", "title_prefix": "[站A]"}
+    )
+    assert u_wc.endswith("key=k1")
+    assert p_wc["msgtype"] == "markdown" and "245.5" in p_wc["markdown"]["content"] and "[站A]" in p_wc["markdown"]["content"]
+
+    # 2. 钉钉机器人自动拼接 timestamp & sign
+    u_dt, p_dt = render_notification_payload(
+        "dingtalk",
+        alarm_evt,
+        {"url": "https://oapi.dingtalk.com/robot/send?access_token=abc", "secret": "SEC_TEST_123"},
+        now_ts=1700000100,
+    )
+    assert "timestamp=1700000100000" in u_dt and "sign=" in u_dt
+    assert p_dt["msgtype"] == "markdown" and "bus_a" in p_dt["markdown"]["text"]
+
+    # 3. 飞书交互卡片 + 加签
+    _, p_fs = render_notification_payload(
+        "feishu",
+        alarm_evt,
+        {"url": "https://open.feishu.cn/open-apis/bot/v2/hook/xyz", "secret": "FS_SECRET"},
+        now_ts=1700000100,
+    )
+    assert p_fs["msg_type"] == "interactive"
+    assert p_fs["card"]["header"]["template"] == "red"
+    assert p_fs["timestamp"] == "1700000100" and len(p_fs["sign"]) > 10
+
+    assert detect_template_from_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=1") == "wecom"
+    assert detect_template_from_url("https://oapi.dingtalk.com/robot/send?access_token=1") == "dingtalk"
+    assert detect_template_from_url("https://open.feishu.cn/open-apis/bot/v2/hook/1") == "feishu"
+
+    # 4. SMTP 邮件模板保存、测试推送与实采越限发信
+    sent_msgs: list[Any] = []
+
+    class _FakeSMTPSSL:
+        def __init__(self, host, port, timeout=None, context=None):
+            self.host = host
+            self.port = port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def login(self, user, pw):
+            self.user = user
+
+        def send_message(self, msg):
+            sent_msgs.append(msg)
+
+    monkeypatch.setattr(smtplib, "SMTP_SSL", _FakeSMTPSSL)
+
+    root = tmp_path / "ws"
+    (root / "src").mkdir(parents=True)
+    src_db = root / "src" / "m.db"
+    with sqlite3.connect(src_db) as conn:
+        conn.execute("CREATE TABLE m (id INTEGER PRIMARY KEY, voltage REAL)")
+        conn.execute("INSERT INTO m VALUES (1, 248.0)")
+
+    app = create_app(
+        definition_db="samp/samp_define.db",
+        source_db="src/m.db",
+        result_dir="samp",
+        enable_scheduler=False,
+        root_dir=root,
+    )
+    with TestClient(app) as client:
+        r_save = client.put(
+            "/api/settings/webhook",
+            json={
+                "enabled": True,
+                "template": "email",
+                "title_prefix": "[变电站告警]",
+                "smtp_host": "smtp.example.local",
+                "smtp_port": 465,
+                "smtp_tls": True,
+                "smtp_user": "ops@example.local",
+                "smtp_password": "secret",
+                "smtp_from": "ops@example.local",
+                "smtp_to": "duty1@example.local, duty2@example.local",
+            },
+        )
+        assert r_save.status_code == 200, r_save.text
+        r_test = client.post("/api/settings/webhook/test", json={})
+        assert r_test.status_code == 200 and r_test.json()["ok"] is True
+        assert len(sent_msgs) == 1
+        assert "[变电站告警]" in str(sent_msgs[0]["Subject"])
+        assert "duty1@example.local" in str(sent_msgs[0]["To"])
+
+
+def test_export_xlsx_multisheet_and_parquet_formats(tmp_path):
+    """验证 Excel 多工作表(.xlsx，含 openpyxl 与纯标准库兜底)及 Apache Parquet(.parquet) 导出。"""
+    import io
+    import struct
+    import openpyxl
+    from samp.exporters import build_xlsx_workbook
+
+    root = tmp_path / "ws"
+    (root / "src").mkdir(parents=True)
+    src_db = root / "src" / "plant.db"
+    with sqlite3.connect(src_db) as conn:
+        conn.execute("CREATE TABLE meter (id INTEGER PRIMARY KEY, voltage REAL, tag TEXT)")
+        conn.execute("INSERT INTO meter VALUES (1, 221.5, 'A1'), (2, 219.8, 'A2')")
+        conn.execute("CREATE TABLE inv (id INTEGER PRIMARY KEY, kw REAL)")
+        conn.execute("INSERT INTO inv VALUES (10, 85.2)")
+
+    app = create_app(
+        definition_db="samp/samp_define.db",
+        source_db="src/plant.db",
+        result_dir="samp",
+        enable_scheduler=False,
+        root_dir=root,
+    )
+    with TestClient(app) as client:
+        fmt_res = client.get("/api/export/formats")
+        assert fmt_res.status_code == 200
+        fmts = fmt_res.json()["formats"]
+        assert fmts["csv"]["available"] and fmts["xlsx"]["available"] and fmts["parquet"]["available"]
+
+        d = client.post(
+            "/api/definitions",
+            json={
+                "name": "station_multi",
+                "source_database": "src/plant.db",
+                "source_table": "meter",
+                "fields": ["voltage", "tag"],
+                "items": [
+                    {"item_id": "i1", "source_database": "src/plant.db", "source_table": "meter", "target_table": "meter", "fields": ["voltage", "tag"]},
+                    {"item_id": "i2", "source_database": "src/plant.db", "source_table": "inv", "target_table": "inv", "fields": ["kw"]},
+                ],
+                "interval_seconds": 0,
+            },
+        ).json()
+        sid = d["id"]
+        assert client.post(f"/api/trigger/{sid}", json={"blocking": True, "sampled_at": 1700001000}).status_code == 200
+        assert client.post(f"/api/trigger/{sid}", json={"blocking": True, "sampled_at": 1700001060}).status_code == 200
+
+        # 1. Excel 多工作表导出（概要 + meter + inv）
+        rx = client.get(
+            f"/api/query/{sid}/export",
+            params={"start": 1700000000, "end": 1700002000, "format": "xlsx", "all_items": "true"},
+        )
+        assert rx.status_code == 200
+        assert "spreadsheetml" in rx.headers["content-type"]
+        wb = openpyxl.load_workbook(io.BytesIO(rx.content))
+        assert wb.sheetnames == ["概要_Summary", "meter", "inv"]
+        assert wb["meter"].max_row == 5  # 1 表头 + 4 行数据
+        assert wb["inv"].max_row == 3    # 1 表头 + 2 行数据
+
+        # 同步验证纯标准库 OOXML 兜底器也能被 openpyxl 正常读取
+        stdlib_xlsx = build_xlsx_workbook(
+            [("meter", ["sample_time", "row_key", "voltage"], [{"sample_time": 1700001000, "row_key": "1", "voltage": 221.5}])],
+            summary_rows=[("采样点", "station_multi")],
+            force_stdlib=True,
+        )
+        wb2 = openpyxl.load_workbook(io.BytesIO(stdlib_xlsx))
+        assert len(wb2.sheetnames) == 2
+        assert wb2["meter"].cell(2, 4).value == 221.5
+
+        # 2. Apache Parquet 导出（严格验证 PAR1 首尾魔数、Footer 长度与列元数据）
+        rp = client.get(
+            f"/api/query/{sid}/export",
+            params={"start": 1700000000, "end": 1700002000, "format": "parquet", "item_id": "i1"},
+        )
+        assert rp.status_code == 200
+        raw_pq = rp.content
+        assert raw_pq[:4] == b"PAR1" and raw_pq[-4:] == b"PAR1"
+        footer_len = struct.unpack("<I", raw_pq[-8:-4])[0]
+        assert 20 < footer_len < len(raw_pq) - 8
+        footer_bytes = raw_pq[-8 - footer_len : -8]
+        assert b"voltage" in footer_bytes and b"sample_time" in footer_bytes and b"SAMP-Parquet" in footer_bytes
+
+
+def test_fleet_multi_node_aggregation_offline_tolerance_and_remote_ack(tmp_path):
+    """验证多节点边缘汇聚视图：节点 CRUD、并发聚合本机+在线+离线容错、及跨站远程确认告警。"""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    ack_calls: list[tuple[str, str]] = []
+    remote_acked = {"done": False}
+
+    class _EdgeHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/status":
+                alarms = (
+                    []
+                    if remote_acked["done"]
+                    else [
+                        {
+                            "id": 99,
+                            "time": 1700002000,
+                            "samp_id": 5,
+                            "samp_name": "edge_bus",
+                            "table_name": "meter",
+                            "field": "voltage",
+                            "row_key": "B2",
+                            "value": 244.0,
+                            "min_value": 210.0,
+                            "max_value": 235.0,
+                            "direction": "high",
+                            "severity": "critical",
+                            "message": "edge_bus voltage=244.0",
+                            "acked": False,
+                        }
+                    ]
+                )
+                body = {
+                    "definitions": 2,
+                    "enabled": 2,
+                    "items": [
+                        {
+                            "id": 5,
+                            "name": "edge_bus",
+                            "enabled": True,
+                            "total_rows": 120,
+                            "result_size_bytes": 40960,
+                            "result_files": ["samp/edge_bus_2026.db"],
+                            "last_status": "ok",
+                        },
+                        {
+                            "id": 6,
+                            "name": "edge_err_pt",
+                            "enabled": True,
+                            "total_rows": 0,
+                            "result_size_bytes": 0,
+                            "result_files": [],
+                            "last_status": "error",
+                            "last_run_at": 1700001999,
+                            "last_error": "源表丢失",
+                        },
+                    ],
+                    "scheduler": {"enabled": True, "sampled": 88, "failed": 1, "last_cycle_at": 1700002001},
+                    "threshold_alarms_unacked": len(alarms),
+                    "threshold_alarms_recent": alarms,
+                }
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            if self.path == "/api/alarms/thresholds/99/ack":
+                ack_calls.append((self.path, self.headers.get("X-Admin-Token", "")))
+                remote_acked["done"] = True
+                raw = json.dumps({"ok": True, "unacked": 0}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _EdgeHandler)
+    edge_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        root = tmp_path / "ws"
+        (root / "src").mkdir(parents=True)
+        src_db = root / "src" / "m.db"
+        with sqlite3.connect(src_db) as conn:
+            conn.execute("CREATE TABLE m (id INTEGER PRIMARY KEY, v REAL)")
+            conn.execute("INSERT INTO m VALUES (1, 10.0)")
+
+        app = create_app(
+            definition_db="samp/samp_define.db",
+            source_db="src/m.db",
+            result_dir="samp",
+            enable_scheduler=False,
+            root_dir=root,
+        )
+        with TestClient(app) as client:
+            assert client.get("/fleet").status_code == 200
+
+            # 注册 1 台在线边缘节点 + 1 台离线不可达节点
+            n_ok = client.post(
+                "/api/fleet/nodes",
+                json={
+                    "name": "变电站B_边缘机",
+                    "group_name": "华东区",
+                    "base_url": edge_url,
+                    "api_token": "edge-tok-99",
+                    "timeout_seconds": 2.0,
+                },
+            )
+            assert n_ok.status_code == 200, n_ok.text
+            nid_ok = n_ok.json()["id"]
+            assert n_ok.json()["has_token"] is True and "api_token" not in n_ok.json()
+
+            n_off = client.post(
+                "/api/fleet/nodes",
+                json={
+                    "name": "离线站C",
+                    "group_name": "华西区",
+                    "base_url": "http://127.0.0.1:1",
+                    "timeout_seconds": 1.0,
+                },
+            )
+            assert n_off.status_code == 200
+            nid_off = n_off.json()["id"]
+
+            # 测通在线节点
+            t_res = client.post(f"/api/fleet/nodes/{nid_ok}/test")
+            assert t_res.status_code == 200 and t_res.json()["ok"] is True
+
+            # 汇聚概览：本机(online) + 变电站B(degraded) + 离线站C(offline)
+            ov = client.get("/api/fleet/overview").json()
+            assert ov["summary"]["total_nodes"] == 3
+            assert ov["summary"]["online_nodes"] == 1
+            assert ov["summary"]["degraded_nodes"] == 1
+            assert ov["summary"]["offline_nodes"] == 1
+            assert ov["summary"]["total_rows"] >= 120
+            assert ov["summary"]["fault_definitions"] == 1
+            assert ov["summary"]["unacked_alarms"] == 1
+            assert ov["alarms"][0]["node_name"] == "变电站B_边缘机"
+
+            # 中心页跨站远程确认告警，并验证 X-Admin-Token 透传
+            ack_r = client.post(f"/api/fleet/nodes/{nid_ok}/alarms/99/ack")
+            assert ack_r.status_code == 200
+            assert ack_calls == [("/api/alarms/thresholds/99/ack", "edge-tok-99")]
+
+            ov2 = client.get("/api/fleet/overview").json()
+            assert ov2["summary"]["unacked_alarms"] == 0
+
+            # 删除离线节点
+            assert client.delete(f"/api/fleet/nodes/{nid_off}").status_code == 200
+            assert len(client.get("/api/fleet/nodes").json()["nodes"]) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 

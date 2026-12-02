@@ -561,14 +561,61 @@
     }
   }
 
-  /* ===================== Webhook 配置与越限告警表 ===================== */
+  /* ===================== 模板化告警通知配置（Webhook / 企业微信 / 钉钉 / 飞书 / 邮件）与越限告警表 ===================== */
+  function syncWebhookTemplateUI() {
+    const tmpl = $("wh-template")?.value || "generic";
+    const isEmail = tmpl === "email";
+    $("wh-url")?.classList.toggle("hidden", isEmail);
+    $("wh-secret")?.classList.toggle("hidden", isEmail || tmpl === "wecom");
+    ["wh-smtp-host", "wh-smtp-port", "wh-smtp-tls-wrap", "wh-smtp-user", "wh-smtp-pass", "wh-smtp-to"].forEach((id) => {
+      $(id)?.classList.toggle("hidden", !isEmail);
+    });
+    const urlInput = $("wh-url");
+    if (urlInput && !isEmail) {
+      const phMap = {
+        wecom: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
+        dingtalk: "https://oapi.dingtalk.com/robot/send?access_token=...",
+        feishu: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
+        generic: t("rt.wh_url_ph")
+      };
+      urlInput.placeholder = phMap[tmpl] || t("rt.wh_url_ph");
+    }
+  }
+
+  function _collectWebhookPayload() {
+    return {
+      enabled: $("wh-enabled").checked,
+      template: $("wh-template")?.value || "generic",
+      title_prefix: ($("wh-prefix")?.value || "[SAMP告警]").trim() || "[SAMP告警]",
+      url: $("wh-url").value.trim(),
+      secret: $("wh-secret").value.trim(),
+      timeout_seconds: 5,
+      smtp_host: ($("wh-smtp-host")?.value || "").trim(),
+      smtp_port: Math.max(1, Number($("wh-smtp-port")?.value || 465)),
+      smtp_tls: Boolean($("wh-smtp-tls")?.checked ?? true),
+      smtp_user: ($("wh-smtp-user")?.value || "").trim(),
+      smtp_password: $("wh-smtp-pass")?.value || "",
+      smtp_from: ($("wh-smtp-user")?.value || "").trim(),
+      smtp_to: ($("wh-smtp-to")?.value || "").trim()
+    };
+  }
+
   async function loadWebhookConfig() {
     if (!$("webhook-bar")) return;
     try {
       const cfg = await api("/api/settings/webhook");
       $("wh-enabled").checked = Boolean(cfg.enabled);
+      if ($("wh-template")) $("wh-template").value = cfg.template || "generic";
+      if ($("wh-prefix")) $("wh-prefix").value = cfg.title_prefix || "[SAMP告警]";
       $("wh-url").value = cfg.url || "";
       $("wh-secret").value = cfg.secret || "";
+      if ($("wh-smtp-host")) $("wh-smtp-host").value = cfg.smtp_host || "";
+      if ($("wh-smtp-port")) $("wh-smtp-port").value = cfg.smtp_port ?? 465;
+      if ($("wh-smtp-tls")) $("wh-smtp-tls").checked = cfg.smtp_tls !== false;
+      if ($("wh-smtp-user")) $("wh-smtp-user").value = cfg.smtp_user || "";
+      if ($("wh-smtp-pass")) $("wh-smtp-pass").value = cfg.smtp_password || "";
+      if ($("wh-smtp-to")) $("wh-smtp-to").value = cfg.smtp_to || "";
+      syncWebhookTemplateUI();
     } catch {}
   }
 
@@ -577,12 +624,7 @@
       await api("/api/settings/webhook", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          enabled: $("wh-enabled").checked,
-          url: $("wh-url").value.trim(),
-          secret: $("wh-secret").value.trim(),
-          timeout_seconds: 5
-        })
+        body: JSON.stringify(_collectWebhookPayload())
       });
       toast(t("rt.wh_saved"), "ok");
     } catch (err) {
@@ -595,11 +637,7 @@
       const res = await api("/api/settings/webhook/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url: $("wh-url").value.trim(),
-          secret: $("wh-secret").value.trim(),
-          timeout_seconds: 5
-        })
+        body: JSON.stringify(_collectWebhookPayload())
       });
       toast(res.ok ? t("rt.wh_test_ok") : t("rt.wh_test_err", { detail: res.detail || "" }), res.ok ? "ok" : "error");
     } catch (err) {
@@ -826,6 +864,7 @@
         setTab("alarms");
       }
     });
+    $("wh-template")?.addEventListener("change", syncWebhookTemplateUI);
     $("btn-wh-save")?.addEventListener("click", saveWebhookConfig);
     $("btn-wh-test")?.addEventListener("click", testWebhookPush);
     $("btn-alarms-ack-all")?.addEventListener("click", async () => {

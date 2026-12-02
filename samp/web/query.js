@@ -333,15 +333,16 @@
       metaEl.className = "mono text-muted";
       return;
     }
+    const capSuffix = seriesRes.series_truncated ? ` · Top ${seriesRes.max_series} row_key` : "";
     if (seriesRes.truncated) {
-      metaEl.textContent = t("q.truncated_info", { max: seriesRes.max_raw_points });
+      metaEl.textContent = `${t("q.truncated_info", { max: seriesRes.max_raw_points })}${capSuffix}`;
       metaEl.className = "mono text-warn";
     } else if (seriesRes.bucket_seconds > 0) {
-      metaEl.textContent = t("q.bucket_info", { sec: seriesRes.bucket_seconds });
-      metaEl.className = "mono text-muted";
+      metaEl.textContent = `${t("q.bucket_info", { sec: seriesRes.bucket_seconds })}${capSuffix}`;
+      metaEl.className = seriesRes.series_truncated ? "mono text-warn" : "mono text-muted";
     } else {
-      metaEl.textContent = t("q.raw_info", { n: seriesRes.total_raw_rows });
-      metaEl.className = "mono text-muted";
+      metaEl.textContent = `${t("q.raw_info", { n: seriesRes.total_raw_rows })}${capSuffix}`;
+      metaEl.className = seriesRes.series_truncated ? "mono text-warn" : "mono text-muted";
     }
   }
 
@@ -499,10 +500,14 @@
       let keysJob = Promise.resolve(null);
       let timesJob = Promise.resolve(null);
       if (refreshSeries) {
+        // 趋势曲线仅需数值列，避免将大段文本字段拉入曲线 JSON
+        const numSet = new Set(state.itemSchema.numeric_fields || []);
+        const numSelected = numSet.size ? req.fields.filter((f) => numSet.has(f)) : req.fields;
+        const seriesFields = numSelected.length ? numSelected : req.fields;
         const sParams = new URLSearchParams({
           start: String(req.start),
           end: String(req.end),
-          fields: req.fields.join(","),
+          fields: seriesFields.join(","),
           agg: req.agg
         });
         if (req.itemId) sParams.set("item_id", req.itemId);
@@ -559,17 +564,19 @@
     }
   }
 
-  function exportCsv() {
+  function exportData(fmt = "csv") {
     const req = buildRequest();
     if (!req) return;
     const params = new URLSearchParams({
       start: String(req.snapTime !== null ? req.snapTime : req.start),
       end: String(req.snapTime !== null ? req.snapTime : req.end),
       fields: req.fields.join(","),
-      order: req.order
+      order: req.order,
+      format: fmt
     });
     if (req.itemId) params.set("item_id", req.itemId);
     if (req.rowKeys.length) params.set("row_keys", req.rowKeys.join(","));
+    if (fmt === "xlsx") params.set("all_items", "true");
     window.location.href = `/api/query/${req.id}/export?${params.toString()}`;
   }
 
@@ -596,7 +603,17 @@
 
   function bindEvents() {
     $("btn-query").addEventListener("click", () => runQuery(0, false, true));
-    $("btn-export").addEventListener("click", exportCsv);
+    $("btn-export").addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("export-menu")?.classList.toggle("open");
+    });
+    $("export-menu")?.addEventListener("click", (e) => {
+      const item = e.target.closest("[data-export-fmt]");
+      if (!item) return;
+      $("export-menu").classList.remove("open");
+      exportData(item.dataset.exportFmt);
+    });
+    document.addEventListener("click", () => $("export-menu")?.classList.remove("open"));
     $("btn-reset-zoom").addEventListener("click", () => state.chart?.resetZoom());
     $("btn-export-png").addEventListener("click", () => {
       const def = currentDefinition();

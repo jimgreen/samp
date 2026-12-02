@@ -16,6 +16,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .exporters import build_parquet_bytes, build_xlsx_workbook, export_capabilities
+from .fleet import FleetAggregator
 from .governance import AuthManager
 from .manual import ensure_manual_pdf_bytes, render_manual_download_html, render_manual_online_html
 from .scheduler import SamplingScheduler
@@ -70,17 +72,44 @@ class RetentionRunIn(BaseModel):
 
 class WebhookConfigIn(BaseModel):
     enabled: bool = False
+    template: str = "generic"  # generic | wecom | dingtalk | feishu | email
+    title_prefix: str = "[SAMP告警]"
     url: str = ""
     secret: str = ""
     timeout_seconds: int = Field(default=5, ge=1, le=30)
     custom_headers: dict[str, str] = Field(default_factory=dict)
+    smtp_host: str = ""
+    smtp_port: int = Field(default=465, ge=1, le=65535)
+    smtp_tls: bool = True
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_to: str = ""
 
 
 class WebhookTestIn(BaseModel):
+    template: str = "generic"
+    title_prefix: str = "[SAMP告警]"
     url: str = ""
     secret: str = ""
     timeout_seconds: int = Field(default=5, ge=1, le=30)
     custom_headers: dict[str, str] = Field(default_factory=dict)
+    smtp_host: str = ""
+    smtp_port: int = Field(default=465, ge=1, le=65535)
+    smtp_tls: bool = True
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_to: str = ""
+
+
+class EdgeNodeIn(BaseModel):
+    name: str
+    base_url: str
+    group_name: str = "默认站区"
+    api_token: str | None = None
+    enabled: bool = True
+    timeout_seconds: float = Field(default=3.0, ge=1.0, le=15.0)
 
 
 class AuthLoginIn(BaseModel):
@@ -174,6 +203,7 @@ def create_app(
     store = Store(definition_db, source_db, result_dir, root_dir=root_dir)
     scheduler = SamplingScheduler(store, workers=workers, align=align)
     auth_manager = AuthManager(scheduler.runtime_store, initial_password=admin_password)
+    fleet_aggregator = FleetAggregator(store, scheduler, scheduler.runtime_store)
     if not enable_scheduler:
         scheduler.mark_disabled()
 
@@ -205,6 +235,7 @@ def create_app(
     app.state.store = store
     app.state.scheduler = scheduler
     app.state.auth = auth_manager
+    app.state.fleet = fleet_aggregator
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
     @app.get("/api/config")
@@ -713,6 +744,7 @@ def create_app(
         agg: str = Query("avg"),
         max_points: int = Query(600, ge=50, le=5000),
         max_raw_points: int = Query(20000, ge=100, le=200000),
+        max_series: int = Query(24, ge=1, le=200),
         item_id: str | None = None,
     ):
         if end < start:
@@ -729,11 +761,16 @@ def create_app(
                 max_points,
                 max_raw_points,
                 item_id=item_id,
+                max_series=max_series,
             )
         except KeyError as exc:
             raise HTTPException(404, str(exc))
         except ValueError as exc:
             raise HTTPException(400, str(exc))
+
+    @app.get("/api/export/formats")
+    def list_export_formats():
+        return {"formats": export_capabilities()}
 
     @app.get("/api/query/{samp_id}/export")
     def export_query(
@@ -744,16 +781,91 @@ def create_app(
         row_keys: str = "",
         order: str = Query("asc"),
         item_id: str | None = None,
+        format: str = Query("csv"),
+        all_items: bool = Query(True),
     ):
         if end < start:
             raise HTTPException(400, "end 不能早于 start")
+        fmt = (format or "csv").strip().lower()
+        if fmt not in ("csv", "xlsx", "parquet"):
+            raise HTTPException(400, "format 仅支持 csv / xlsx / parquet")
+
+        sel_fields = _split_csv_param(fields)
+        sel_keys = _split_csv_param(row_keys)
+
+        if fmt == "xlsx":
+            definition = store.get_definition(samp_id)
+            if not definition:
+                raise HTTPException(404, f"采样定义 #{samp_id} 不存在")
+            items = definition.get("items") or [
+                {
+                    "item_id": "i1",
+                    "source_table": definition.get("source_table") or "",
+                    "target_table": "",
+                }
+            ]
+            # 多采集项默认整点多 Sheet 导出；传 all_items=false 且指定 item_id 时仅导出单工作表
+            target_items = items
+            if not all_items and item_id:
+                matched = [it for it in items if it.get("item_id") == item_id]
+                if matched:
+                    target_items = matched
+
+            sheets: list[tuple[str, list[str], list[dict[str, Any]]]] = []
+            sheet_stats: list[str] = []
+            total_exported = 0
+            try:
+                for it in target_items:
+                    it_id = it.get("item_id")
+                    use_fields = sel_fields if (item_id and it_id == item_id) or len(target_items) == 1 else None
+                    _, cols, it_rows = store.iter_query_rows(
+                        samp_id,
+                        start,
+                        end,
+                        use_fields,
+                        sel_keys,
+                        order,
+                        item_id=it_id,
+                    )
+                    row_list = list(it_rows)
+                    total_exported += len(row_list)
+                    sheet_title = str(it.get("target_table") or it.get("source_table") or it_id or "data")
+                    sheets.append((sheet_title, cols, row_list))
+                    sheet_stats.append(f"{sheet_title} ({len(row_list)} 行)")
+            except KeyError as exc:
+                raise HTTPException(404, str(exc))
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
+
+            from datetime import datetime as _dt
+
+            summary_rows = [
+                ("采样点名称", definition["samp_name"]),
+                ("采样点 ID", samp_id),
+                ("时间范围", f"{_dt.fromtimestamp(start):%Y-%m-%d %H:%M:%S} ~ {_dt.fromtimestamp(end):%Y-%m-%d %H:%M:%S}"),
+                ("排序方式", order),
+                ("包含工作表", ", ".join(sheet_stats)),
+                ("导出总行数", total_exported),
+                ("导出时间", f"{_dt.now():%Y-%m-%d %H:%M:%S}"),
+            ]
+            payload = build_xlsx_workbook(sheets, summary_rows=summary_rows)
+            suffix = f"_{item_id}" if (not all_items and item_id) else ""
+            filename = f"{definition['samp_name']}{suffix}_samples.xlsx"
+            return Response(
+                content=payload,
+                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                headers={
+                    "Content-Disposition": f"attachment; filename=\"samples.xlsx\"; filename*=UTF-8''{quote(filename)}"
+                },
+            )
+
         try:
             definition, columns, iterator = store.iter_query_rows(
                 samp_id,
                 start,
                 end,
-                _split_csv_param(fields),
-                _split_csv_param(row_keys),
+                sel_fields,
+                sel_keys,
                 order,
                 item_id=item_id,
             )
@@ -761,6 +873,23 @@ def create_app(
             raise HTTPException(404, str(exc))
         except ValueError as exc:
             raise HTTPException(400, str(exc))
+
+        if fmt == "parquet":
+            try:
+                schema_info = store.definition_fields_schema(samp_id, item_id=item_id)
+                field_types = schema_info.get("field_types") or {}
+            except Exception:
+                field_types = {}
+            payload = build_parquet_bytes(columns, iterator, field_types=field_types)
+            suffix = f"_{item_id}" if item_id else ""
+            filename = f"{definition['samp_name']}{suffix}_samples.parquet"
+            return Response(
+                content=payload,
+                media_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": f"attachment; filename=\"samples.parquet\"; filename*=UTF-8''{quote(filename)}"
+                },
+            )
 
         def csv_stream():
             buf = io.StringIO()
@@ -977,7 +1106,8 @@ def create_app(
     @app.post("/api/settings/webhook/test")
     async def test_webhook(payload: WebhookTestIn = Body(default_factory=WebhookTestIn)):
         try:
-            override = payload.model_dump() if payload.url else None
+            has_override = bool(payload.url or (payload.template == "email" and payload.smtp_host))
+            override = payload.model_dump() if has_override else None
             return await asyncio.to_thread(scheduler.threshold_engine.test_webhook, override)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
@@ -1065,6 +1195,73 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc))
 
+    # ===================== 4. 多节点边缘汇聚 API =====================
+
+    @app.get("/api/fleet/nodes")
+    def list_fleet_nodes():
+        return {"nodes": scheduler.runtime_store.list_edge_nodes(include_secret=False)}
+
+    @app.post("/api/fleet/nodes")
+    def create_fleet_node(payload: EdgeNodeIn):
+        try:
+            return scheduler.runtime_store.upsert_edge_node(
+                name=payload.name,
+                base_url=payload.base_url,
+                group_name=payload.group_name,
+                api_token=payload.api_token or "",
+                enabled=payload.enabled,
+                timeout_seconds=payload.timeout_seconds,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, f"边缘节点名称已存在: {exc}")
+
+    @app.put("/api/fleet/nodes/{node_id}")
+    def update_fleet_node(node_id: int, payload: EdgeNodeIn):
+        try:
+            return scheduler.runtime_store.upsert_edge_node(
+                node_id=node_id,
+                name=payload.name,
+                base_url=payload.base_url,
+                group_name=payload.group_name,
+                api_token=payload.api_token,
+                enabled=payload.enabled,
+                timeout_seconds=payload.timeout_seconds,
+            )
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, f"边缘节点名称已存在: {exc}")
+
+    @app.delete("/api/fleet/nodes/{node_id}")
+    def delete_fleet_node(node_id: int):
+        if not scheduler.runtime_store.delete_edge_node(node_id):
+            raise HTTPException(404, "边缘节点不存在")
+        return {"ok": True, "id": node_id}
+
+    @app.post("/api/fleet/nodes/{node_id}/test")
+    async def test_fleet_node(node_id: int):
+        try:
+            return await asyncio.to_thread(fleet_aggregator.test_node, node_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+
+    @app.get("/api/fleet/overview")
+    async def fleet_overview(include_local: bool = True):
+        return await asyncio.to_thread(fleet_aggregator.overview, include_local)
+
+    @app.post("/api/fleet/nodes/{node_id}/alarms/{alarm_id}/ack")
+    async def fleet_ack_alarm(node_id: int, alarm_id: int):
+        try:
+            return await asyncio.to_thread(fleet_aggregator.ack_node_alarm, node_id, alarm_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc))
+
     @app.get("/api/health")
     def health():
         return {"status": "ok", "service": "samp", **store.summary(), "scheduler": scheduler.snapshot_summary()}
@@ -1093,9 +1290,15 @@ def create_app(
             response.headers["Cache-Control"] = "no-cache"
         return response
 
+    _page_ver_cache: list[Any] = [0.0, 0]
+
     def render_page(filename: str) -> str:
+        now_m = time.monotonic()
+        if now_m - _page_ver_cache[0] > 3.0 or not _page_ver_cache[1]:
+            _page_ver_cache[1] = int(max((p.stat().st_mtime for p in WEB_DIR.iterdir() if p.is_file()), default=0))
+            _page_ver_cache[0] = now_m
+        ver = _page_ver_cache[1]
         html = (WEB_DIR / filename).read_text(encoding="utf-8")
-        ver = int(max((p.stat().st_mtime for p in WEB_DIR.iterdir() if p.is_file()), default=0))
         return html.replace('.css"', f'.css?v={ver}"').replace('.js"', f'.js?v={ver}"')
 
     @app.get("/", include_in_schema=False)
@@ -1105,6 +1308,10 @@ def create_app(
     @app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
     def dashboard_page():
         return render_page("dashboard.html")
+
+    @app.get("/fleet", response_class=HTMLResponse, include_in_schema=False)
+    def fleet_page():
+        return render_page("fleet.html")
 
     @app.get("/definitions", response_class=HTMLResponse, include_in_schema=False)
     def definitions_page():

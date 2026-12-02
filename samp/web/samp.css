@@ -4523,3 +4523,113 @@ html[data-read-only="1"] [data-ack-alarm] {
   color: var(--text-primary);
 }
 
+/* ===================== 多格式导出下拉菜单 & 通知模板条 & 多节点汇聚 ===================== */
+.export-dropdown {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.export-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 176px;
+  padding: 4px;
+  border-radius: var(--radius-card);
+  border: var(--border);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-overlay);
+  z-index: 90;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.export-menu.open {
+  display: flex;
+}
+
+.export-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: calc(var(--radius-btn) - 1px);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.export-menu-item:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+.export-menu-item .fmt-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+[data-theme="glassmorphism"] .export-menu {
+  background: rgba(15, 23, 42, 0.95);
+  backdrop-filter: blur(20px) saturate(150%);
+}
+
+.policy-bar .ctrl-prefix {
+  width: 104px;
+}
+
+.policy-bar .ctrl-smtp-host {
+  width: 146px;
+}
+
+.policy-bar .ctrl-smtp-port {
+  width: 62px;
+}
+
+.policy-bar .ctrl-smtp-to {
+  width: 178px;
+}
+
+.fleet-split {
+  display: grid;
+  grid-template-rows: minmax(210px, 1.08fr) minmax(190px, 0.92fr);
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.fleet-split > .panel {
+  min-height: 0;
+}
+
+.fleet-node-row {
+  cursor: pointer;
+}
+
+.fleet-node-row.selected td {
+  background: var(--bg-selected) !important;
+}
+
+.fleet-node-row.selected td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+html[data-read-only="1"] #btn-fleet-add,
+html[data-read-only="1"] [data-fleet-edit],
+html[data-read-only="1"] [data-fleet-del],
+html[data-read-only="1"] [data-fleet-ack] {
+  opacity: 0.7;
+  border-style: dashed;
+}
+
+

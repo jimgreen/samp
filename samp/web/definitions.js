@@ -1376,9 +1376,13 @@
     const table = currentSourceTable();
     const filter = $("f-filter").value.trim();
     if (!db || !table) return;
+    if (state.inspectAbort) state.inspectAbort.abort();
+    const ctrl = new AbortController();
+    state.inspectAbort = ctrl;
     try {
       const url = `/api/source/inspect?source_database=${encodeURIComponent(db)}&source_table=${encodeURIComponent(table)}&filter=${encodeURIComponent(filter)}`;
-      const data = await api(url);
+      const data = await api(url, { signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
       state.sourceData = data;
       let targetChecked;
       if ($("f-all-fields")?.checked) {
@@ -1410,6 +1414,7 @@
       syncActiveItemFromForm();
       renderItemsStrip();
     } catch (err) {
+      if (err?.name === "AbortError") return;
       $("preview-meta").textContent = err.message;
       $("preview-wrap").innerHTML = "";
       toast(err.message, "error");
@@ -1417,11 +1422,13 @@
   }
 
   async function openDrawer(mode, def = null) {
-    try {
-      state.config = await api("/api/config");
-      renderMetrics();
-    } catch {
-      // 忽略网络瞬断，沿用当前缓存目录
+    if (!state.config || !(state.config.source_databases || []).length) {
+      try {
+        state.config = await api("/api/config");
+        renderMetrics();
+      } catch {
+        // 忽略网络瞬断，沿用当前缓存目录
+      }
     }
     $("f-id").value = mode === "edit" && def ? String(def.id) : "";
     state.editingOriginal =
@@ -1958,10 +1965,12 @@
   }
 
   async function openTableSample() {
-    try {
-      state.config = await api("/api/config");
-      renderMetrics();
-    } catch {}
+    if (!state.config || !(state.config.source_databases || []).length) {
+      try {
+        state.config = await api("/api/config");
+        renderMetrics();
+      } catch {}
+    }
     const allDbs = state.config.source_databases || [];
     const dirs = collectedDirs();
     const countByDir = new Map();
@@ -2170,14 +2179,15 @@
     }
   }
 
-  async function loadAll() {
+  async function loadAll(includeConfig = true) {
     try {
-      const [cfg, defs, statusData] = await Promise.all([
-        api("/api/config"),
+      const jobs = [
+        includeConfig ? api("/api/config") : Promise.resolve(state.config),
         api("/api/definitions"),
         api("/api/status")
-      ]);
-      state.config = cfg;
+      ];
+      const [cfg, defs, statusData] = await Promise.all(jobs);
+      if (cfg) state.config = cfg;
       state.definitions = defs;
       state.health = statusData;
       state.runtimeById = new Map((statusData.items || []).map((it) => [it.id, it]));
@@ -2724,10 +2734,10 @@
     }
   });
   setInterval(() => {
-    if (!document.hidden) loadAll();
+    if (!document.hidden) loadAll(false);
   }, 15000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) loadAll();
+    if (!document.hidden) loadAll(false);
   });
-  window.addEventListener("samp:auth-changed", () => loadAll());
+  window.addEventListener("samp:auth-changed", () => loadAll(false));
 })();
