@@ -225,6 +225,7 @@
             <button type="button" class="tab-btn active" data-tab="status" data-i18n="rt.tab_status">运行状态</button>
             <button type="button" class="tab-btn" data-tab="logs" data-i18n="rt.tab_logs">执行日志</button>
             <button type="button" class="tab-btn" data-tab="storage" data-i18n="rt.tab_storage">结果库管理</button>
+            <button type="button" class="tab-btn" data-tab="alarms"><span data-i18n="rt.tab_alarms">越限告警</span><span class="tab-badge hidden" id="rt-alarm-tab-badge">0</span></button>
           </div>
           <select id="status-filter" class="select-ctrl">
             <option value="all" data-i18n="rt.filter_all">全部</option>
@@ -238,6 +239,13 @@
             <option value="all" data-i18n="filter.all_logs">全部日志</option>
             <option value="ok" data-i18n="filter.only_ok">仅成功</option>
             <option value="error" data-i18n="filter.only_error">仅失败</option>
+          </select>
+          <select id="alarm-status-filter" class="select-ctrl hidden">
+            <option value="all" data-i18n="rt.alarm_filter_all">全部状态</option>
+            <option value="unacked" data-i18n="rt.alarm_filter_unacked">仅未确认</option>
+          </select>
+          <select id="alarm-def-filter" class="select-ctrl hidden">
+            <option value="" data-i18n="rt.alarm_filter_def_all">全部采样点</option>
           </select>
         </div>
         <div class="toolbar-group">
@@ -304,6 +312,37 @@
         </table>
       </div>
 
+      <!-- Tab 3 顶部：滚动归档与保留期策略紧凑条（三段分组：清理策略 | 冷备 | 操作） -->
+      <div class="policy-bar hidden" id="retention-bar">
+        <label class="policy-check"><input type="checkbox" id="ret-enabled"><span data-i18n="rt.ret_enable">自动归档/清理</span></label>
+        <span class="text-muted" data-i18n="rt.ret_days">保留(天)</span>
+        <input type="number" min="0" id="ret-days" class="ctrl ctrl-sm ctrl-num mono" value="0">
+        <span class="text-muted" data-i18n="rt.ret_mb">容量上限(MB)</span>
+        <input type="number" min="0" step="any" id="ret-mb" class="ctrl ctrl-sm ctrl-num mono" value="0">
+        <label class="policy-check"><input type="checkbox" id="ret-protect-year" checked><span data-i18n="rt.ret_protect_year">保护当年</span></label>
+        <label class="policy-check"><input type="checkbox" id="ret-orphans-only"><span data-i18n="rt.ret_orphans_only">仅孤儿</span></label>
+        <span class="policy-sep" aria-hidden="true"></span>
+        <label class="policy-check"><input type="checkbox" id="ret-archive"><span data-i18n="rt.ret_archive">冷备</span></label>
+        <input type="text" id="ret-dir" list="ret-dir-list" class="ctrl ctrl-sm ctrl-dir mono" data-i18n-placeholder="rt.ret_dir_ph" placeholder="冷备目录/共享路径">
+        <datalist id="ret-dir-list">
+          <option value="archive/cold_backup"></option>
+          <option value="archive/yearly"></option>
+          <option value="backup/samp_archive"></option>
+        </datalist>
+        <select id="ret-mode" class="select-ctrl ctrl-sm">
+          <option value="copy" data-i18n="rt.ret_copy">复制</option>
+          <option value="move" data-i18n="rt.ret_move">移动</option>
+        </select>
+        <span class="text-muted" data-i18n="rt.ret_interval">间隔(分)</span>
+        <input type="number" min="1" id="ret-interval" class="ctrl ctrl-sm ctrl-num mono" value="60">
+        <span class="policy-sep" aria-hidden="true"></span>
+        <button type="button" id="btn-ret-save" class="btn xs primary" data-i18n="action.save">保存</button>
+        <button type="button" id="btn-ret-dry" class="btn xs" data-i18n="rt.ret_dry_run">试跑</button>
+        <button type="button" id="btn-ret-run" class="btn xs" data-i18n="rt.ret_run_now">立即执行</button>
+        <button type="button" id="btn-ret-logs" class="btn xs" data-i18n="rt.ret_logs_btn">执行记录</button>
+        <span class="policy-status-text mono policy-log-link" id="ret-last-meta" title="">—</span>
+      </div>
+
       <!-- Tab 3: 结果库管理 -->
       <div class="table-scroll hidden" id="pane-storage">
         <table class="data-table">
@@ -322,6 +361,37 @@
           </thead>
           <tbody id="storage-tbody">
             <tr><td colspan="9" class="empty-cell">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Tab 4 顶部：Webhook 主动推送配置条 -->
+      <div class="policy-bar hidden" id="webhook-bar">
+        <label class="policy-check"><input type="checkbox" id="wh-enabled"><span data-i18n="rt.wh_enable">Webhook 推送</span></label>
+        <input type="url" id="wh-url" class="ctrl ctrl-sm ctrl-url mono" data-i18n-placeholder="rt.wh_url_ph" placeholder="https://hooks.example.com/samp">
+        <input type="password" id="wh-secret" class="ctrl ctrl-sm ctrl-secret mono" data-i18n-placeholder="rt.wh_secret_ph" placeholder="签名密钥(可选)">
+        <button type="button" id="btn-wh-save" class="btn xs primary" data-i18n="action.save">保存</button>
+        <button type="button" id="btn-wh-test" class="btn xs" data-i18n="rt.wh_test">测试推送</button>
+        <button type="button" id="btn-alarms-ack-all" class="btn xs" data-i18n="alarm.ack_all">全部确认</button>
+      </div>
+
+      <!-- Tab 4: 阈值越限告警记录 -->
+      <div class="table-scroll hidden" id="pane-alarms">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th class="num" data-i18n="col.time">时间</th>
+              <th data-i18n="col.name">采样点</th>
+              <th data-i18n="def.thresh_field">字段</th>
+              <th class="mono">row_key</th>
+              <th class="num" data-i18n="col.value_bound">实测 / 阈值</th>
+              <th data-i18n="col.severity">级别</th>
+              <th data-i18n="col.webhook">推送</th>
+              <th class="sticky-actions" data-i18n="col.actions">操作</th>
+            </tr>
+          </thead>
+          <tbody id="alarms-tbody">
+            <tr><td colspan="8" class="empty-cell">—</td></tr>
           </tbody>
         </table>
       </div>
@@ -347,6 +417,36 @@
     </div>
     <div class="modal-foot">
       <button type="button" class="btn" id="inspect-db-close" data-i18n="action.close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 滚动归档与保留期执行审计日志弹窗 -->
+<div class="modal-backdrop" id="ret-logs-backdrop">
+  <div class="modal modal-accent modal-wide" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <span data-i18n="rt.ret_logs_title">滚动归档与保留期执行记录</span>
+      <button type="button" class="btn ghost xs" id="ret-logs-close" data-i18n="action.close">关闭</button>
+    </div>
+    <div class="modal-body" style="padding:0">
+      <div class="table-scroll" style="max-height:420px">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th class="num" data-i18n="col.time">时间</th>
+              <th data-i18n="col.trigger">触发</th>
+              <th data-i18n="col.status">状态</th>
+              <th class="num" data-i18n="rt.ret_archive">冷备</th>
+              <th class="num" data-i18n="action.delete">删除</th>
+              <th class="num" data-i18n="col.size">释放</th>
+              <th data-i18n="col.last_msg">明细</th>
+            </tr>
+          </thead>
+          <tbody id="ret-logs-tbody">
+            <tr><td colspan="7" class="empty-cell">—</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 </div>

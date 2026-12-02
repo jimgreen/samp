@@ -1,7 +1,7 @@
 /* SAMP 大屏幕主画面控制器：驱动 5 联 KPI、动态 SVG 采样流拓扑、全息成功率圆环与 Canvas 趋势图 */
 
 (function () {
-  const { $, esc, t, api, toast, formatBytes, initChrome, onLangChange, onThemeChange, syncAlarmsFromStatus, syncSidebarHealthMini } = window.SAMP;
+  const { $, esc, t, api, toast, formatBytes, initChrome, onLangChange, onThemeChange, syncAlarmsFromStatus, buildThresholdQueryUrl, syncSidebarHealthMini } = window.SAMP;
 
   const CIRCUMFERENCE = 2 * Math.PI * 44; // r=44 => 276.46
   const state = {
@@ -11,21 +11,35 @@
     activeTab: "logs",
     refreshMs: 5000,
     timer: null,
-    loading: false
+    loading: false,
+    storageTick: 0,
+    lastResultSize: -1,
+    trendPts: [],
+    trendHoverIdx: -1
   };
 
   /* ===================== 数据拉取与刷新控制 ===================== */
-  async function loadAll(showSpin = false) {
+  async function loadAll(showSpin = false, forceStorage = false) {
     if (state.loading) return;
     state.loading = true;
     const btn = $("btn-dash-refresh");
     if (showSpin && btn) btn.classList.add("spinning");
     try {
-      const [statusData, storageData, configData] = await Promise.all([
+      const [statusData, configData] = await Promise.all([
         api("/api/status"),
-        api("/api/storage/databases"),
         state.config ? Promise.resolve(state.config) : api("/api/config")
       ]);
+      const curSize = Number(statusData?.result_size_bytes ?? -1);
+      const needStorage =
+        forceStorage ||
+        showSpin ||
+        !state.storage ||
+        state.activeTab === "storage" ||
+        curSize !== state.lastResultSize ||
+        state.storageTick % 3 === 0;
+      state.storageTick += 1;
+      state.lastResultSize = curSize;
+      const storageData = needStorage ? await api("/api/storage/databases") : state.storage;
       state.status = statusData;
       state.storage = storageData;
       state.config = configData;
@@ -68,21 +82,26 @@
 
     const nowSec = Math.floor(Date.now() / 1000);
     const dueTimes = items
-      .filter((it) => it.enabled && it.next_due_at)
-      .map((it) => Number(it.next_due_at))
+      .filter((it) => it.enabled && (it.next_run_at || it.next_due_at))
+      .map((it) => Number(it.next_run_at ?? it.next_due_at))
       .filter((ts) => Number.isFinite(ts) && ts > 0)
       .sort((a, b) => a - b);
     const nextDue = dueTimes.length ? dueTimes[0] : null;
     const nextDelta = nextDue !== null ? Math.max(0, nextDue - nowSec) : null;
 
     const fixedDueTimes = fixed
-      .filter((it) => it.enabled && it.next_due_at)
-      .map((it) => Number(it.next_due_at))
+      .filter((it) => it.enabled && (it.next_run_at || it.next_due_at))
+      .map((it) => Number(it.next_run_at ?? it.next_due_at))
+      .filter((ts) => Number.isFinite(ts) && ts > 0)
       .sort((a, b) => a - b);
     const fixedNextDelta = fixedDueTimes.length ? Math.max(0, fixedDueTimes[0] - nowSec) : null;
 
     const faultItems = items.filter((it) => it.last_status === "error" || it.last_error);
-    const faultCount = faultItems.length + (sched.last_error ? 1 : 0);
+    const sampleFaultCount = faultItems.length + (sched.last_error ? 1 : 0);
+    const threshAlarms = st.threshold_alarms_recent || [];
+    const threshUnacked = Number(st.threshold_alarms_unacked || threshAlarms.length || 0);
+    const faultCount = sampleFaultCount + threshUnacked;
+    const retention = st.retention || {};
 
     const logTotal = logs.length;
     const logOk = logs.filter((lg) => lg.status === "ok").length;
@@ -93,8 +112,8 @@
 
     const dbList = db.items || [];
     const rtdbCount = dbList.filter((d) => d.rtdb_registered).length;
-    const orphanCount = Number(db.orphans || 0);
-    const totalSize = Number(db.total_size_bytes || 0);
+    const orphanCount = Number(db.orphans ?? dbList.filter((d) => d.is_orphan).length);
+    const totalSize = Number(db.total_size_bytes ?? st.result_size_bytes ?? 0);
     const srcDbs = (cfg.source_databases || []).length;
 
     return {
@@ -112,7 +131,11 @@
       trigger,
       nextDelta,
       fixedNextDelta,
+      sampleFaultCount,
+      threshAlarms,
+      threshUnacked,
       faultCount,
+      retention,
       logTotal,
       logOk,
       avgMs,
@@ -182,8 +205,8 @@
     $("kpi-dbs-val").textContent = String(m.dbList.length);
     $("kpi-dbs-sub").textContent = t("dash.kpi_dbs_sub", { rtdb: m.rtdbCount, orphan: m.orphanCount });
     $("kpi-size-val").textContent = formatBytes(m.totalSize);
-    const okRuns = Number(m.sched.total_sampled || 0);
-    const failRuns = Number(m.sched.total_failed || 0);
+    const okRuns = Number(m.sched.sampled ?? m.sched.total_sampled ?? 0);
+    const failRuns = Number(m.sched.failed ?? m.sched.total_failed ?? 0);
     const runsEl = $("kpi-runs-val");
     runsEl.textContent = `${okRuns} / ${failRuns}`;
     runsEl.className = failRuns > 0 ? "danger" : "ok";
@@ -211,7 +234,8 @@
     $("sub-source").textContent = m.cfg.default_source_db || "SQLite";
 
     $("val-result").textContent = String(m.dbList.length);
-    $("sub-result").textContent = `RTDB ${m.rtdbCount} · ${formatBytes(m.totalSize)}`;
+    const retTag = m.retention?.enabled ? ` · ${t("dash.ret_on")}` : "";
+    $("sub-result").textContent = `RTDB ${m.rtdbCount} · ${formatBytes(m.totalSize)}${retTag}`;
 
     $("val-fault").textContent = String(m.faultCount);
     const faultNode = $("node-fault");
@@ -222,12 +246,23 @@
       faultNode.className = "topo-node danger-state";
       faultIcon.className = "node-icon danger";
       faultVal.className = "node-val danger";
-      faultSub.textContent = t("state.error");
+      faultNode.href = m.threshUnacked > 0 && m.sampleFaultCount === 0 ? "/runtime#alarms" : "/runtime";
+      faultSub.textContent =
+        m.threshUnacked > 0
+          ? t("dash.fault_detail", { s: m.sampleFaultCount, t: m.threshUnacked })
+          : t("state.error");
     } else {
       faultNode.className = "topo-node ok-state";
       faultIcon.className = "node-icon ok";
       faultVal.className = "node-val ok";
+      faultNode.href = "/runtime";
       faultSub.textContent = t("dash.fault_zero");
+    }
+
+    const alarmBadge = $("dash-alarm-tab-badge");
+    if (alarmBadge) {
+      alarmBadge.textContent = String(m.threshUnacked);
+      alarmBadge.classList.toggle("hidden", m.threshUnacked <= 0);
     }
 
     // 中央全息八角成功率圆环
@@ -386,8 +421,9 @@
       const bh = (rows / maxRows) * ch;
       const x = pad.left + idx * step + (step - barW) / 2;
       const y = pad.top + ch - bh;
+      const isHover = idx === state.trendHoverIdx;
       ctx.fillStyle = d.status === "error" ? danger : okColor;
-      ctx.globalAlpha = d.status === "error" ? 0.55 : 0.34;
+      ctx.globalAlpha = isHover ? 0.72 : d.status === "error" ? 0.55 : 0.34;
       ctx.fillRect(x, y, barW, Math.max(2, bh));
     });
     ctx.globalAlpha = 1;
@@ -396,8 +432,10 @@
     const pts = data.map((d, idx) => ({
       x: pad.left + idx * step + step / 2,
       y: pad.top + ch - (Number(d.duration_ms || 0) / maxMs) * ch,
-      err: d.status === "error"
+      err: d.status === "error",
+      row: d
     }));
+    state.trendPts = pts;
 
     ctx.beginPath();
     pts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
@@ -417,15 +455,30 @@
     ctx.fill();
     ctx.globalAlpha = 1;
 
-    // 节点圆点
-    pts.forEach((p) => {
+    // 悬停竖向准星线
+    if (state.trendHoverIdx >= 0 && state.trendHoverIdx < pts.length) {
+      const hp = pts[state.trendHoverIdx];
+      ctx.save();
+      ctx.strokeStyle = accent;
+      ctx.globalAlpha = 0.5;
+      ctx.setLineDash([3, 3]);
       ctx.beginPath();
-      ctx.arc(p.x, p.y, p.err ? 3.5 : 2.3, 0, Math.PI * 2);
+      ctx.moveTo(hp.x, pad.top);
+      ctx.lineTo(hp.x, pad.top + ch);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 节点圆点
+    pts.forEach((p, idx) => {
+      const isHover = idx === state.trendHoverIdx;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, isHover ? 4.8 : p.err ? 3.5 : 2.3, 0, Math.PI * 2);
       ctx.fillStyle = p.err ? danger : accent;
       ctx.fill();
     });
 
-    // X 轴首尾时间标签
+    // X 轴首尾时间标签（后端返回字段为 time，兼容 finished_at）
     const fmtShort = (ts) => {
       if (!ts) return "";
       const dt = new Date(Number(ts) * 1000);
@@ -436,9 +489,70 @@
     ctx.font = `11px ${fontMono}`;
     ctx.textBaseline = "top";
     ctx.textAlign = "left";
-    ctx.fillText(fmtShort(data[0].finished_at), pad.left, pad.top + ch + 6);
+    ctx.fillText(fmtShort(data[0].time ?? data[0].finished_at), pad.left, pad.top + ch + 6);
     ctx.textAlign = "right";
-    ctx.fillText(fmtShort(data[data.length - 1].finished_at), pad.left + cw, pad.top + ch + 6);
+    ctx.fillText(fmtShort(data[data.length - 1].time ?? data[data.length - 1].finished_at), pad.left + cw, pad.top + ch + 6);
+  }
+
+  function initTrendTooltip() {
+    const canvas = $("dash-trend-canvas");
+    const wrap = canvas?.parentElement;
+    if (!canvas || !wrap || canvas.dataset.tipBound) return;
+    canvas.dataset.tipBound = "1";
+    const tip = document.createElement("div");
+    tip.className = "dash-trend-tip hidden";
+    wrap.appendChild(tip);
+
+    canvas.addEventListener("mousemove", (ev) => {
+      if (!state.trendPts.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      let best = -1;
+      let bestDist = Infinity;
+      state.trendPts.forEach((p, idx) => {
+        const d = Math.abs(p.x - mx);
+        if (d < bestDist) {
+          bestDist = d;
+          best = idx;
+        }
+      });
+      if (best < 0 || bestDist > 26) {
+        if (state.trendHoverIdx !== -1) {
+          state.trendHoverIdx = -1;
+          tip.classList.add("hidden");
+          if (state.status) renderTrendChart(state.status.recent_logs || []);
+        }
+        return;
+      }
+      if (state.trendHoverIdx !== best) {
+        state.trendHoverIdx = best;
+        if (state.status) renderTrendChart(state.status.recent_logs || []);
+      }
+      const pt = state.trendPts[best];
+      const lg = pt.row || {};
+      const ts = Number(lg.time ?? lg.finished_at ?? 0);
+      const dt = ts ? new Date(ts * 1000) : null;
+      const p2 = (n) => String(n).padStart(2, "0");
+      const tm = dt ? `${p2(dt.getHours())}:${p2(dt.getMinutes())}:${p2(dt.getSeconds())}` : "—";
+      const isErr = lg.status === "error";
+      tip.innerHTML =
+        `<div class="tip-title">${esc(lg.samp_name || `#${lg.samp_id}`)} <span class="mono">${esc(tm)}</span></div>` +
+        `<div class="tip-meta">${Number(lg.rows_written || 0)} ${esc(t("dash.kpi_rows_unit"))} · ${Number(lg.duration_ms || 0)}ms · <strong class="${isErr ? "text-danger" : "text-ok"}">${esc(isErr ? t("state.error") : t("state.ok"))}</strong></div>` +
+        (isErr && lg.message ? `<div class="tip-err">${esc(lg.message)}</div>` : "");
+      tip.classList.remove("hidden");
+      const left = Math.min(rect.width - tip.offsetWidth - 8, Math.max(8, pt.x + 10));
+      const top = Math.max(6, pt.y - tip.offsetHeight - 8);
+      tip.style.left = `${left}px`;
+      tip.style.top = `${top}px`;
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+      if (state.trendHoverIdx !== -1) {
+        state.trendHoverIdx = -1;
+        if (state.status) renderTrendChart(state.status.recent_logs || []);
+      }
+      tip.classList.add("hidden");
+    });
   }
 
   /* ===================== 右下实时流水 / 热点采样点 / 存储 Top ===================== */
@@ -456,16 +570,42 @@
       }
       listEl.innerHTML = logs
         .map((lg) => {
-          const dt = new Date(Number(lg.finished_at || 0) * 1000);
+          const ts = Number(lg.time ?? lg.finished_at ?? 0);
+          const dt = ts ? new Date(ts * 1000) : null;
           const p2 = (n) => String(n).padStart(2, "0");
-          const tm = Number.isNaN(dt.getTime()) ? "—" : `${p2(dt.getHours())}:${p2(dt.getMinutes())}:${p2(dt.getSeconds())}`;
+          const tm = !dt || Number.isNaN(dt.getTime()) ? "—" : `${p2(dt.getHours())}:${p2(dt.getMinutes())}:${p2(dt.getSeconds())}`;
           const isErr = lg.status === "error";
           const href = lg.samp_id ? `/query?id=${encodeURIComponent(lg.samp_id)}` : "/runtime";
-          return `<a class="feed-row" href="${href}" title="${esc(lg.error || lg.samp_name || "")}">
+          return `<a class="feed-row" href="${href}" title="${esc(lg.message || lg.error || lg.samp_name || "")}">
             <span class="feed-time">${esc(tm)}</span>
             <span class="feed-name">${esc(lg.samp_name || `#${lg.samp_id}`)}</span>
             <span class="feed-meta">${Number(lg.rows_written || 0)} · ${Number(lg.duration_ms || 0)}ms</span>
             <span class="feed-status ${isErr ? "error" : "ok"}">${esc(isErr ? t("state.error") : t("state.ok"))}</span>
+          </a>`;
+        })
+        .join("");
+      return;
+    }
+
+    if (state.activeTab === "alarms") {
+      const alarms = m.threshAlarms || [];
+      if (countEl) countEl.textContent = String(m.threshUnacked || alarms.length);
+      if (!alarms.length) {
+        listEl.innerHTML = `<div class="feed-empty">${esc(t("dash.empty_alarms"))}</div>`;
+        return;
+      }
+      listEl.innerHTML = alarms
+        .map((a) => {
+          const dt = new Date(Number(a.time || 0) * 1000);
+          const p2 = (n) => String(n).padStart(2, "0");
+          const tm = Number.isNaN(dt.getTime()) ? "—" : `${p2(dt.getHours())}:${p2(dt.getMinutes())}:${p2(dt.getSeconds())}`;
+          const bound = a.direction === "high" ? `>${a.max_value}` : `<${a.min_value}`;
+          const href = buildThresholdQueryUrl ? buildThresholdQueryUrl(a) : `/runtime#alarms`;
+          return `<a class="feed-row" href="${esc(href)}" title="${esc(a.message || "")}">
+            <span class="feed-time">${esc(tm)}</span>
+            <span class="feed-name">${esc(a.samp_name)} · ${esc(a.field)}</span>
+            <span class="feed-meta">${esc(a.value)} (${esc(bound)})</span>
+            <span class="feed-status error">${esc(t(a.severity === "critical" ? "sev.critical" : "sev.warn"))}</span>
           </a>`;
         })
         .join("");
@@ -484,9 +624,10 @@
         .map((it, idx) => {
           const rows = Number(it.total_rows || 0);
           const pct = Math.max(4, Math.round((rows / maxRows) * 100));
-          return `<a class="feed-row rank-row" href="/query?id=${encodeURIComponent(it.id)}" title="${esc(it.samp_name)}">
+          const label = it.name || it.samp_name || `#${it.id}`;
+          return `<a class="feed-row rank-row" href="/query?id=${encodeURIComponent(it.id)}" title="${esc(label)}">
             <span class="rank-idx ${idx < 3 ? "top" : ""}">${idx + 1}</span>
-            <span class="feed-name">${esc(it.samp_name)}</span>
+            <span class="feed-name">${esc(label)}</span>
             <span class="rank-bar-track"><span class="rank-bar-fill" style="width:${pct}%"></span></span>
             <span class="feed-meta">${rows.toLocaleString()}</span>
           </a>`;
@@ -507,9 +648,11 @@
       .map((d, idx) => {
         const size = Number(d.size_bytes || 0);
         const pct = Math.max(4, Math.round((size / maxBytes) * 100));
-        return `<a class="feed-row rank-row" href="/runtime#storage" title="${esc(d.relative_path || d.name)}">
+        const dbPath = d.path || d.relative_path || d.filename || d.name || "";
+        const dbLabel = d.filename || d.name || dbPath;
+        return `<a class="feed-row rank-row" href="/runtime#storage" title="${esc(dbPath)}">
           <span class="rank-idx ${idx < 3 ? "top" : ""}">${idx + 1}</span>
-          <span class="feed-name">${esc(d.name)}</span>
+          <span class="feed-name">${esc(dbLabel)}</span>
           <span class="rank-bar-track"><span class="rank-bar-fill" style="width:${pct}%"></span></span>
           <span class="feed-meta">${esc(formatBytes(size))}</span>
         </a>`;
@@ -527,13 +670,11 @@
     const btn = $("btn-dash-sample-all");
     if (btn) btn.disabled = true;
     try {
-      const res = await api("/api/definitions/batch/sample", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: enabledIds })
-      });
-      toast(t("dash.toast_all_ok", { ok: res.ok_count || 0, fail: res.error_count || 0 }), res.error_count ? "error" : "ok");
-      await loadAll(false);
+      const res = await api("/api/sample/all", { method: "POST" });
+      const okCnt = (res.completed || []).length;
+      const failCnt = (res.failed || []).length;
+      toast(t("dash.toast_all_ok", { ok: okCnt, fail: failCnt }), failCnt ? "error" : "ok");
+      await loadAll(false, true);
     } catch (err) {
       toast(err.message || String(err), "error");
     } finally {
@@ -584,10 +725,15 @@
         renderTrendChart(m.logs);
       }
     });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) loadAll(false);
+    });
+    window.addEventListener("samp:auth-changed", () => loadAll(false));
   }
 
   initChrome({ pollGlobalAlarms: false });
+  initTrendTooltip();
   bindEvents();
-  loadAll(false);
+  loadAll(false, true);
   scheduleRefresh();
 })();

@@ -1720,7 +1720,12 @@ class Store:
         times = sorted(found, reverse=True)[:safe_limit]
         return {"item_id": selected_item["item_id"], "times": times, "total": len(times)}
 
-    def run_sample(self, samp_id: int, sampled_at: int | None = None) -> dict[str, Any]:
+    def run_sample(
+        self,
+        samp_id: int,
+        sampled_at: int | None = None,
+        on_rows_written: Any | None = None,
+    ) -> dict[str, Any]:
         started = time.perf_counter()
         sampled_at = int(time.time() if sampled_at is None else sampled_at)
         definition = self._raw_definition(samp_id)
@@ -1745,6 +1750,7 @@ class Store:
         total_written = 0
         tables_written: list[str] = []
         item_results: list[dict[str, Any]] = []
+        written_batches: list[tuple[str, str, list[tuple[str, dict[str, Any]]]]] = []
 
         with self._db_lock(db_path), self._connect(db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1802,6 +1808,8 @@ class Store:
                     raise
                 total_written += len(rows)
                 tables_written.append(table)
+                if on_rows_written is not None and rows:
+                    written_batches.append((item["source_table"], table, rows))
                 item_results.append(
                     {
                         "item_id": item["item_id"],
@@ -1811,6 +1819,9 @@ class Store:
                         "rows_written": len(rows),
                     }
                 )
+
+        if on_rows_written is not None and written_batches:
+            on_rows_written(samp_id, definition["samp_name"], sampled_at, written_batches)
 
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return {
@@ -2267,10 +2278,20 @@ class Store:
         }
 
     def status(self) -> dict[str, Any]:
-        summary = self.summary()
+        """单次读取全部定义并汇总运行状态，避免 N+1 次重复查询定义库。"""
+        with self._connect(self.definition_db) as conn:
+            raw_rows = conn.execute("SELECT * FROM samp_define ORDER BY id").fetchall()
+        definitions = len(raw_rows)
+        enabled = sum(1 for r in raw_rows if int(r["enabled"] or 0) != 0)
+        dbs = self.list_result_databases()
+        result_size_bytes = sum(int(item.get("size_bytes") or 0) for item in dbs)
+        items = [self._runtime_status_from_row(row) for row in raw_rows]
         return {
-            **summary,
-            "items": [self.runtime_status(item["id"]) for item in self.list_definitions()],
+            "definitions": definitions,
+            "enabled": enabled,
+            "result_databases": len(dbs),
+            "result_size_bytes": result_size_bytes,
+            "items": items,
         }
 
     def _inspect_result_db_meta(self, path: Path) -> dict[str, Any]:
@@ -2339,7 +2360,10 @@ class Store:
         return meta
 
     def runtime_status(self, samp_id: int) -> dict[str, Any]:
-        definition = self._raw_definition(samp_id)
+        return self._runtime_status_from_row(self._raw_definition(samp_id))
+
+    def _runtime_status_from_row(self, definition: sqlite3.Row) -> dict[str, Any]:
+        samp_id = int(definition["id"])
         items = self._items_from_row(definition)
         spec = self._spec_from_row(definition)
         files = self._list_spec_result_files(spec)

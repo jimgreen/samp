@@ -243,21 +243,52 @@ function _ensureAlarmDrawer() {
   `;
   document.body.appendChild(backdrop);
   $("samp-alarm-close").addEventListener("click", () => backdrop.classList.remove("open"));
-  $("samp-alarm-ack-all").addEventListener("click", () => {
+  $("samp-alarm-ack-all").addEventListener("click", async () => {
     const acked = _getAckedSet();
     _activeAlarms.forEach((a) => acked.add(a.sig));
     _saveAckedSet(acked);
+    if (_activeAlarms.some((a) => a.kind === "threshold")) {
+      try {
+        await api("/api/alarms/thresholds/ack-all", { method: "POST" });
+        _activeAlarms = _activeAlarms.filter((a) => a.kind !== "threshold");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    }
     renderAlarmUI();
   });
-  $("samp-alarm-list").addEventListener("click", (e) => {
+  $("samp-alarm-list").addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-ack-sig]");
     if (!btn) return;
+    const sig = btn.dataset.ackSig;
+    const alarmId = btn.dataset.thresholdAlarmId;
+    if (alarmId) {
+      try {
+        await api(`/api/alarms/thresholds/${alarmId}/ack`, { method: "POST" });
+        _activeAlarms = _activeAlarms.filter((a) => String(a.alarmId) !== String(alarmId));
+        renderAlarmUI();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      return;
+    }
     const acked = _getAckedSet();
-    acked.add(btn.dataset.ackSig);
+    acked.add(sig);
     _saveAckedSet(acked);
     renderAlarmUI();
   });
   return backdrop;
+}
+
+function buildThresholdQueryUrl(a) {
+  const qs = new URLSearchParams();
+  if (a.samp_id || a.id) qs.set("id", String(a.samp_id || a.id));
+  qs.set("range", "day");
+  qs.set("mode", "shared");
+  if (a.field) qs.set("field", String(a.field));
+  if (a.min_value !== null && a.min_value !== undefined && a.min_value !== "") qs.set("ref_low", String(a.min_value));
+  if (a.max_value !== null && a.max_value !== undefined && a.max_value !== "") qs.set("ref_high", String(a.max_value));
+  return `/query?${qs.toString()}`;
 }
 
 function renderAlarmUI() {
@@ -271,7 +302,7 @@ function renderAlarmUI() {
     return;
   }
   const acked = _getAckedSet();
-  const unacked = _activeAlarms.filter((a) => !acked.has(a.sig)).length;
+  const unacked = _activeAlarms.filter((a) => a.kind === "threshold" || !acked.has(a.sig)).length;
   pill.classList.remove("hidden");
   pill.classList.toggle("acked", unacked === 0);
   pill.innerHTML = `<span class="alarm-dot"></span><span>${esc(t("alarm.badge", { n: count }))}</span>`;
@@ -283,21 +314,32 @@ function renderAlarmUI() {
   $("samp-alarm-close").textContent = t("action.close");
   $("samp-alarm-list").innerHTML = _activeAlarms
     .map((a) => {
-      const isAcked = acked.has(a.sig);
-      const locHref = a.id ? `/definitions?edit=${a.id}` : "/runtime#logs";
+      const isAcked = a.kind !== "threshold" && acked.has(a.sig);
+      const locHref = a.kind === "threshold" ? "/runtime#alarms" : a.id ? `/definitions?edit=${a.id}` : "/runtime#logs";
+      const curveBtn =
+        a.kind === "threshold"
+          ? `<a class="btn xs primary" href="${esc(buildThresholdQueryUrl(a))}">${esc(t("alarm.view_curve"))}</a>`
+          : "";
+      const sevBadge =
+        a.kind === "threshold"
+          ? `<span class="badge ${a.severity === "critical" ? "danger" : "warn"}">${esc(t(a.severity === "critical" ? "sev.critical" : "sev.warn"))}</span>`
+          : "";
       return `
         <div class="alarm-card">
           <div class="alarm-card-head">
-            <strong>${esc(a.title)}</strong>
+            <strong>${esc(a.title)} ${sevBadge}</strong>
             <span class="mono text-muted">${esc(formatTime(a.time, true))}</span>
           </div>
           <div class="alarm-card-msg">${esc(a.message)}</div>
           <div class="alarm-card-foot">
-            <a class="btn xs" href="${locHref}">${esc(t("alarm.locate"))}</a>
+            <div class="chip-row">
+              ${curveBtn}
+              <a class="btn xs" href="${locHref}">${esc(t("alarm.locate"))}</a>
+            </div>
             ${
               isAcked
                 ? `<span class="badge warn">${esc(t("alarm.acked"))}</span>`
-                : `<button type="button" class="btn xs" data-ack-sig="${esc(a.sig)}">${esc(t("alarm.ack"))}</button>`
+                : `<button type="button" class="btn xs" data-ack-sig="${esc(a.sig)}" ${a.alarmId ? `data-threshold-alarm-id="${a.alarmId}"` : ""}>${esc(t("alarm.ack"))}</button>`
             }
           </div>
         </div>`;
@@ -311,6 +353,7 @@ function syncAlarmsFromStatus(statusData) {
   for (const item of items) {
     if (item.last_status === "error" && item.last_error) {
       alarms.push({
+        kind: "sample",
         id: item.id,
         title: item.name,
         time: item.last_run_at,
@@ -319,15 +362,36 @@ function syncAlarmsFromStatus(statusData) {
       });
     }
   }
+  const threshList = statusData?.threshold_alarms_recent || [];
+  for (const ta of threshList) {
+    alarms.push({
+      kind: "threshold",
+      alarmId: ta.id,
+      id: ta.samp_id,
+      samp_id: ta.samp_id,
+      field: ta.field,
+      min_value: ta.min_value,
+      max_value: ta.max_value,
+      severity: ta.severity || "warn",
+      title: `${ta.samp_name} · ${ta.field}`,
+      time: ta.time,
+      message: ta.message,
+      sig: `thresh:${ta.id}`
+    });
+  }
   const sched = statusData?.scheduler || {};
   if (!alarms.length && sched.failed > 0 && sched.last_error && !sched.last_success_at) {
     alarms.push({
+      kind: "scheduler",
       id: null,
       title: t("alarm.scheduler_err"),
       time: sched.last_cycle_at,
       message: sched.last_error,
       sig: `sched:${sched.last_error}`
     });
+  }
+  if (statusData?.auth) {
+    _applyAuthState(statusData.auth);
   }
   // 故障恢复后自动从已确认集合中移除归档
   const activeSigs = new Set(alarms.map((a) => a.sig));
@@ -497,7 +561,8 @@ function initPortalSidebar() {
       const subLinks = [
         { href: "/runtime", label: t("rt.tab_status"), active: curPath === "/runtime" && (!curHash || curHash === "#status") },
         { href: "/runtime#logs", label: t("rt.tab_logs"), active: curPath === "/runtime" && curHash === "#logs" },
-        { href: "/runtime#storage", label: t("rt.tab_storage"), active: curPath === "/runtime" && curHash === "#storage" }
+        { href: "/runtime#storage", label: t("rt.tab_storage"), active: curPath === "/runtime" && curHash === "#storage" },
+        { href: "/runtime#alarms", label: t("rt.tab_alarms"), active: curPath === "/runtime" && curHash === "#alarms" }
       ];
       return (
         `<div class="flyout-head"><span>${esc(labelText)}</span><span class="flyout-group-tag">${esc(groupTitle)}</span></div>` +
@@ -1153,8 +1218,22 @@ function initChrome({ pollGlobalAlarms = true } = {}) {
       backdrop.classList.add("open");
     });
   }
-  // 全局 `/` 快捷键聚焦当前页面首个可见搜索框
+  // 全局快捷键：`/` 聚焦首个可见搜索框，`Esc` 关闭顶层模态框或告警抽屉
   document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      if ($("samp-confirm-backdrop")?.classList.contains("open")) return;
+      const openModals = [...document.querySelectorAll(".modal-backdrop.open")];
+      if (openModals.length) {
+        openModals[openModals.length - 1].classList.remove("open");
+        return;
+      }
+      const alarmDrawer = $("samp-alarm-backdrop");
+      if (alarmDrawer?.classList.contains("open")) {
+        alarmDrawer.classList.remove("open");
+        return;
+      }
+      return;
+    }
     if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) return;
     const tag = (document.activeElement?.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -1170,16 +1249,183 @@ function initChrome({ pollGlobalAlarms = true } = {}) {
   });
   applyI18nToDOM();
   syncThemePickerUI();
+  initAuthControl();
   renderConnStatus();
   pollConnHealth();
   setInterval(() => {
     if (!document.hidden) pollConnHealth();
   }, 15000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      pollConnHealth();
+      if (pollGlobalAlarms) pollAlarms();
+    }
+  });
   onLangChange(renderConnStatus);
+  onLangChange(renderAuthPill);
   if (pollGlobalAlarms) {
     pollAlarms();
-    setInterval(pollAlarms, 20000);
+    setInterval(() => {
+      if (!document.hidden) pollAlarms();
+    }, 20000);
   }
+}
+
+/* ===================== 轻量访问控制（只读 / 管理员口令） ===================== */
+let _authState = { enabled: false, has_password: false, authenticated: true, read_only: false };
+
+function _applyAuthState(st) {
+  if (!st || typeof st !== "object") return;
+  const changed = _authState.read_only !== Boolean(st.read_only) || _authState.enabled !== Boolean(st.enabled);
+  _authState = { ..._authState, ...st };
+  document.documentElement.dataset.readOnly = _authState.read_only ? "1" : "0";
+  renderAuthPill();
+  if (changed) {
+    window.dispatchEvent(new CustomEvent("samp:auth-changed", { detail: { ..._authState } }));
+  }
+}
+
+function renderAuthPill() {
+  const btn = $("auth-pill-btn");
+  if (!btn) return;
+  btn.classList.remove("is-readonly", "is-admin");
+  if (!_authState.enabled) {
+    btn.innerHTML = `<svg class="ico ico-xs" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg><span>${esc(t("auth.open"))}</span>`;
+  } else if (_authState.read_only) {
+    btn.classList.add("is-readonly");
+    btn.innerHTML = `<svg class="ico ico-xs" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>${esc(t("auth.readonly"))}</span>`;
+  } else {
+    btn.classList.add("is-admin");
+    btn.innerHTML = `<svg class="ico ico-xs" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg><span>${esc(t("auth.admin"))}</span>`;
+  }
+}
+
+function _ensureAuthModal() {
+  let backdrop = $("samp-auth-backdrop");
+  if (backdrop) return backdrop;
+  backdrop = document.createElement("div");
+  backdrop.id = "samp-auth-backdrop";
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `
+    <div class="modal modal-accent" role="dialog" aria-modal="true" style="max-width:380px">
+      <div class="modal-head">
+        <span id="auth-modal-title"></span>
+        <button type="button" class="btn ghost xs" id="auth-modal-close">×</button>
+      </div>
+      <div class="modal-body auth-modal-grid">
+        <div class="auth-section" id="auth-login-sec">
+          <input type="password" id="auth-login-pw" class="ctrl" autocomplete="current-password">
+          <button type="button" class="btn primary" id="auth-login-submit"></button>
+        </div>
+        <div class="auth-section" id="auth-logout-sec">
+          <button type="button" class="btn" id="auth-logout-submit"></button>
+        </div>
+        <div class="auth-section" id="auth-cfg-sec">
+          <label class="policy-check"><input type="checkbox" id="auth-cfg-enable"><span id="auth-cfg-enable-txt"></span></label>
+          <input type="password" id="auth-cfg-new-pw" class="ctrl" autocomplete="new-password">
+          <button type="button" class="btn primary" id="auth-cfg-submit"></button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(backdrop);
+  const close = () => backdrop.classList.remove("open");
+  $("auth-modal-close").addEventListener("click", close);
+  backdrop.addEventListener("click", (e) => {
+    if (e.target === backdrop) close();
+  });
+
+  $("auth-login-submit").addEventListener("click", async () => {
+    const pw = $("auth-login-pw").value;
+    try {
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: pw })
+      });
+      _applyAuthState(res);
+      $("auth-login-pw").value = "";
+      toast(t("auth.logged_in"), "ok");
+      close();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  $("auth-login-pw").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("auth-login-submit").click();
+  });
+
+  $("auth-logout-submit").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/auth/logout", { method: "POST" });
+      _applyAuthState(res);
+      toast(t("auth.logged_out"), "ok");
+      close();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  $("auth-cfg-submit").addEventListener("click", async () => {
+    const enabled = $("auth-cfg-enable").checked;
+    const newPw = $("auth-cfg-new-pw").value.trim();
+    try {
+      const res = await api("/api/auth/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled, new_password: newPw || null, read_only_default: true })
+      });
+      _applyAuthState(res);
+      $("auth-cfg-new-pw").value = "";
+      toast(t("auth.cfg_saved"), "ok");
+      close();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  return backdrop;
+}
+
+function openAuthModal() {
+  const backdrop = _ensureAuthModal();
+  $("auth-modal-title").textContent = t("auth.title");
+  $("auth-login-pw").placeholder = t("auth.pw_ph");
+  $("auth-login-submit").textContent = t("auth.login_btn");
+  $("auth-logout-submit").textContent = t("auth.logout_btn");
+  $("auth-cfg-enable-txt").textContent = t("auth.enable_label");
+  $("auth-cfg-new-pw").placeholder = t("auth.new_pw_ph");
+  $("auth-cfg-submit").textContent = t("auth.save_cfg");
+  $("auth-cfg-enable").checked = Boolean(_authState.enabled);
+
+  const isRO = Boolean(_authState.enabled && _authState.read_only);
+  const isAdmin = Boolean(_authState.enabled && !_authState.read_only);
+  $("auth-login-sec").classList.toggle("hidden", !isRO);
+  $("auth-logout-sec").classList.toggle("hidden", !isAdmin);
+  $("auth-cfg-sec").classList.toggle("hidden", isRO);
+
+  backdrop.classList.add("open");
+  if (isRO) setTimeout(() => $("auth-login-pw")?.focus(), 40);
+}
+
+async function initAuthControl() {
+  const host = document.querySelector(".portal-right");
+  if (host && !$("auth-pill-btn")) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "auth-pill-btn";
+    btn.className = "auth-pill";
+    btn.addEventListener("click", openAuthModal);
+    const controls = host.querySelector(".ui-global-controls");
+    if (controls) host.insertBefore(btn, controls);
+    else host.appendChild(btn);
+  }
+  renderAuthPill();
+  try {
+    const st = await api("/api/auth/status");
+    _applyAuthState(st);
+  } catch {}
 }
 
 /* ===================== HTTP 与全局在途进度条 ===================== */
@@ -1203,6 +1449,10 @@ async function api(url, options = {}) {
       body = {};
     }
     if (!response.ok) {
+      if (response.status === 401 && body.code === "ADMIN_AUTH_REQUIRED") {
+        _applyAuthState({ enabled: true, authenticated: false, read_only: true });
+        openAuthModal();
+      }
       throw new Error(body.detail || `HTTP ${response.status}`);
     }
     return body;
@@ -1212,28 +1462,47 @@ async function api(url, options = {}) {
   }
 }
 
-/* ===================== 轻量过滤条件客户端预检 ===================== */
+/* ===================== 轻量过滤条件客户端预检（与后端 safe_filter 语法对齐） ===================== */
 const _FILTER_CLAUSE_RE =
-  /^([A-Za-z_][A-Za-z0-9_]*)\s*(=|==|!=|<>|>=|<=|>|<|contains|not\s+contains|~)\s*(.+)$/i;
+  /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:(=|==|!=|<>|>=|<=|>|<|contains|not\s+contains|like|not\s+like|~)\s*(.+)|(not\s+)?in\s*\(([^()]+)\)|is\s+(not\s+)?null)$/i;
 
 function validateFilterExpr(expr) {
   const text = String(expr || "").trim();
   if (!text) return true;
+  // 先检查全局括号配对（忽略引号内字符）
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  if (quote || depth !== 0) return false;
   // 按顶层 and / or 切分并检查每条原子子句格式
   const parts = text.split(/\s+(?:and|or)\s+/i);
   for (const raw of parts) {
-    const clause = raw.trim().replace(/^\(+/, "").replace(/\)+$/, "").trim();
+    let clause = raw.trim();
+    while (clause.startsWith("(") && clause.endsWith(")")) {
+      clause = clause.slice(1, -1).trim();
+    }
+    clause = clause.replace(/^\(+/, "").replace(/\)+(?=\s*$)/, (m) => {
+      // 保留 in (...) 尾部必需的右括号
+      return /\bin\s*\([^)]*$/i.test(clause.slice(0, -m.length)) ? ")" : "";
+    }).trim();
     if (!clause) return false;
     if (!_FILTER_CLAUSE_RE.test(clause)) return false;
   }
-  // 检查括号配对
-  let depth = 0;
-  for (const ch of text) {
-    if (ch === "(") depth += 1;
-    else if (ch === ")") depth -= 1;
-    if (depth < 0) return false;
-  }
-  return depth === 0;
+  return true;
 }
 
 let _toastTimer = null;
@@ -1438,6 +1707,7 @@ window.SAMP = {
   applyTheme,
   onThemeChange,
   syncAlarmsFromStatus,
+  buildThresholdQueryUrl,
   syncSidebarHealthMini,
   initChrome,
   api,

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -91,6 +92,78 @@ class RuntimeStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_run_logs_time ON run_logs(id DESC)")
+            # 系统治理设置（归档保留期、全局 Webhook、轻量访问控制）
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS system_settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            # 采样点阈值越限规则
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS threshold_rules (
+                    samp_id INTEGER PRIMARY KEY,
+                    rules_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            # 阈值越限告警记录
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS threshold_alarms (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    time INTEGER NOT NULL,
+                    samp_id INTEGER NOT NULL,
+                    samp_name TEXT NOT NULL,
+                    table_name TEXT NOT NULL DEFAULT '',
+                    field TEXT NOT NULL,
+                    row_key TEXT NOT NULL DEFAULT '',
+                    value REAL NOT NULL,
+                    min_value REAL,
+                    max_value REAL,
+                    direction TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'warn',
+                    message TEXT NOT NULL DEFAULT '',
+                    acked INTEGER NOT NULL DEFAULT 0,
+                    acked_at INTEGER,
+                    webhook_status TEXT NOT NULL DEFAULT 'skip',
+                    webhook_detail TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_threshold_alarms_time ON threshold_alarms(id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_threshold_alarms_acked ON threshold_alarms(acked, id DESC)")
+            # 滚动归档与保留期执行审计日志
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS retention_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    time INTEGER NOT NULL,
+                    trigger TEXT NOT NULL,
+                    dry_run INTEGER NOT NULL DEFAULT 0,
+                    archived_count INTEGER NOT NULL DEFAULT 0,
+                    deleted_count INTEGER NOT NULL DEFAULT 0,
+                    freed_bytes INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    detail_json TEXT NOT NULL DEFAULT '{}'
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_retention_logs_time ON retention_logs(id DESC)")
+            # 轻量管理员会话表（仅存 SHA-256 哈希，支持服务重启不断线与多进程共享）
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS admin_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    expires_at INTEGER NOT NULL
+                )
+                """
+            )
 
     def try_claim_scheduler(
         self,
@@ -254,9 +327,12 @@ class RuntimeStore:
         with self._lock, self._connect() as conn:
             if not active_ids:
                 conn.execute("DELETE FROM definition_state")
+                conn.execute("DELETE FROM threshold_rules")
             else:
                 placeholders = ",".join("?" for _ in active_ids)
-                conn.execute(f"DELETE FROM definition_state WHERE samp_id NOT IN ({placeholders})", list(active_ids))
+                ids_list = list(active_ids)
+                conn.execute(f"DELETE FROM definition_state WHERE samp_id NOT IN ({placeholders})", ids_list)
+                conn.execute(f"DELETE FROM threshold_rules WHERE samp_id NOT IN ({placeholders})", ids_list)
 
     def get_heartbeat(self, lease_seconds: int = 15) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -295,3 +371,283 @@ class RuntimeStore:
                     (safe_limit,),
                 ).fetchall()
         return [dict(row) for row in rows]
+
+    # ===================== 系统设置（归档 / Webhook / 访问控制） =====================
+
+    def get_setting(self, key: str, default: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM system_settings WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return dict(default or {})
+        try:
+            parsed = json.loads(row["value_json"])
+            return parsed if isinstance(parsed, dict) else dict(default or {})
+        except Exception:
+            return dict(default or {})
+
+    def set_setting(self, key: str, value: dict[str, Any]) -> dict[str, Any]:
+        now = int(time.time())
+        payload = json.dumps(value, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO system_settings(key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                """,
+                (key, payload, now),
+            )
+        return dict(value)
+
+    # ===================== 采样点阈值规则与越限告警 =====================
+
+    def get_threshold_rules(self, samp_id: int) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT rules_json FROM threshold_rules WHERE samp_id=?", (int(samp_id),)).fetchone()
+        if row is None:
+            return []
+        try:
+            parsed = json.loads(row["rules_json"])
+            return parsed if isinstance(parsed, list) else []
+        except Exception:
+            return []
+
+    def get_all_threshold_rules(self) -> dict[int, list[dict[str, Any]]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT samp_id, rules_json FROM threshold_rules").fetchall()
+        out: dict[int, list[dict[str, Any]]] = {}
+        for row in rows:
+            try:
+                parsed = json.loads(row["rules_json"])
+                if isinstance(parsed, list):
+                    out[int(row["samp_id"])] = parsed
+            except Exception:
+                continue
+        return out
+
+    def set_threshold_rules(self, samp_id: int, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        now = int(time.time())
+        payload = json.dumps(rules, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            if not rules:
+                conn.execute("DELETE FROM threshold_rules WHERE samp_id=?", (int(samp_id),))
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO threshold_rules(samp_id, rules_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(samp_id) DO UPDATE SET rules_json=excluded.rules_json, updated_at=excluded.updated_at
+                    """,
+                    (int(samp_id), payload, now),
+                )
+        return list(rules)
+
+    def delete_threshold_rules(self, samp_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM threshold_rules WHERE samp_id=?", (int(samp_id),))
+
+    def record_threshold_alarm(
+        self,
+        *,
+        alarm_time: int,
+        samp_id: int,
+        samp_name: str,
+        table_name: str,
+        field: str,
+        row_key: str,
+        value: float,
+        min_value: float | None,
+        max_value: float | None,
+        direction: str,
+        severity: str,
+        message: str,
+        webhook_status: str = "skip",
+        webhook_detail: str = "",
+    ) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO threshold_alarms(
+                    time, samp_id, samp_name, table_name, field, row_key,
+                    value, min_value, max_value, direction, severity, message,
+                    acked, webhook_status, webhook_detail
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    int(alarm_time),
+                    int(samp_id),
+                    samp_name,
+                    table_name,
+                    field,
+                    row_key,
+                    float(value),
+                    min_value,
+                    max_value,
+                    direction,
+                    severity,
+                    message,
+                    webhook_status,
+                    webhook_detail,
+                ),
+            )
+            alarm_id = int(cur.lastrowid)
+            # 保持告警表有界（保留最近 2000 条）
+            conn.execute(
+                "DELETE FROM threshold_alarms WHERE id <= (SELECT id FROM threshold_alarms ORDER BY id DESC LIMIT 1 OFFSET 2000)"
+            )
+            row = conn.execute("SELECT * FROM threshold_alarms WHERE id=?", (alarm_id,)).fetchone()
+        return dict(row) if row else {"id": alarm_id}
+
+    def update_alarm_webhook_status(self, alarm_id: int, status: str, detail: str = "") -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE threshold_alarms SET webhook_status=?, webhook_detail=? WHERE id=?",
+                (status, detail[:500], int(alarm_id)),
+            )
+
+    def list_threshold_alarms(
+        self,
+        limit: int = 100,
+        only_unacked: bool = False,
+        samp_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if only_unacked:
+            clauses.append("acked=0")
+        if samp_id is not None:
+            clauses.append("samp_id=?")
+            params.append(int(samp_id))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM threshold_alarms {where_sql} ORDER BY id DESC LIMIT ?",
+                (*params, safe_limit),
+            ).fetchall()
+        out = []
+        for row in rows:
+            d = dict(row)
+            d["acked"] = bool(d["acked"])
+            out.append(d)
+        return out
+
+    def count_unacked_threshold_alarms(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS c FROM threshold_alarms WHERE acked=0").fetchone()
+        return int(row["c"]) if row else 0
+
+    def ack_threshold_alarm(self, alarm_id: int) -> bool:
+        now = int(time.time())
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE threshold_alarms SET acked=1, acked_at=? WHERE id=?",
+                (now, int(alarm_id)),
+            )
+        return cur.rowcount > 0
+
+    def ack_all_threshold_alarms(self, samp_id: int | None = None) -> int:
+        now = int(time.time())
+        with self._lock, self._connect() as conn:
+            if samp_id is not None:
+                cur = conn.execute(
+                    "UPDATE threshold_alarms SET acked=1, acked_at=? WHERE acked=0 AND samp_id=?",
+                    (now, int(samp_id)),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE threshold_alarms SET acked=1, acked_at=? WHERE acked=0",
+                    (now,),
+                )
+        return int(cur.rowcount)
+
+    # ===================== 滚动归档与保留期审计日志 =====================
+
+    def record_retention_log(
+        self,
+        *,
+        trigger: str,
+        dry_run: bool,
+        archived_count: int,
+        deleted_count: int,
+        freed_bytes: int,
+        status: str,
+        detail: dict[str, Any],
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        payload = json.dumps(detail, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO retention_logs(time, trigger, dry_run, archived_count, deleted_count, freed_bytes, status, detail_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (now, trigger, int(dry_run), int(archived_count), int(deleted_count), int(freed_bytes), status, payload),
+            )
+            log_id = int(cur.lastrowid)
+            conn.execute(
+                "DELETE FROM retention_logs WHERE id <= (SELECT id FROM retention_logs ORDER BY id DESC LIMIT 1 OFFSET 200)"
+            )
+        return {
+            "id": log_id,
+            "time": now,
+            "trigger": trigger,
+            "dry_run": bool(dry_run),
+            "archived_count": int(archived_count),
+            "deleted_count": int(deleted_count),
+            "freed_bytes": int(freed_bytes),
+            "status": status,
+            "detail": detail,
+        }
+
+    def list_retention_logs(self, limit: int = 50) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 200))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM retention_logs ORDER BY id DESC LIMIT ?",
+                (safe_limit,),
+            ).fetchall()
+        out = []
+        for row in rows:
+            d = dict(row)
+            d["dry_run"] = bool(d["dry_run"])
+            try:
+                d["detail"] = json.loads(d.pop("detail_json", "{}") or "{}")
+            except Exception:
+                d["detail"] = {}
+            out.append(d)
+        return out
+
+    # ===================== 管理员会话持久化（仅存哈希） =====================
+
+    def save_admin_session(self, token_hash: str, expires_at: int) -> None:
+        now = int(time.time())
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM admin_sessions WHERE expires_at <= ?", (now,))
+            conn.execute(
+                """
+                INSERT INTO admin_sessions(token_hash, expires_at) VALUES (?, ?)
+                ON CONFLICT(token_hash) DO UPDATE SET expires_at=excluded.expires_at
+                """,
+                (token_hash, int(expires_at)),
+            )
+
+    def touch_admin_session(self, token_hash: str, new_expires_at: int) -> bool:
+        now = int(time.time())
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT expires_at FROM admin_sessions WHERE token_hash=?", (token_hash,)).fetchone()
+            if row is None or int(row["expires_at"]) <= now:
+                if row is not None:
+                    conn.execute("DELETE FROM admin_sessions WHERE token_hash=?", (token_hash,))
+                return False
+            conn.execute("UPDATE admin_sessions SET expires_at=? WHERE token_hash=?", (int(new_expires_at), token_hash))
+            return True
+
+    def delete_admin_session(self, token_hash: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM admin_sessions WHERE token_hash=?", (token_hash,))
+
+    def clear_admin_sessions(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM admin_sessions")

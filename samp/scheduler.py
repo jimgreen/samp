@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from .governance import RetentionManager, ThresholdEngine
 from .runtime_store import RuntimeStore
 from .schedule import compute_fixed_next_run, fixed_due_slots
 from .store import Store
@@ -38,6 +39,8 @@ class SamplingScheduler:
         self._pid = os.getpid()
         runtime_path = runtime_db if runtime_db is not None else Path(store.definition_db).with_name("samp_runtime.db")
         self.runtime_store = RuntimeStore(runtime_path, max_logs=max_logs)
+        self.retention_manager = RetentionManager(self.store, self.runtime_store)
+        self.threshold_engine = ThresholdEngine(self.runtime_store)
 
         self._state_lock = threading.RLock()
         self._sample_locks: dict[int, threading.Lock] = {}
@@ -100,9 +103,24 @@ class SamplingScheduler:
         started = time.perf_counter()
         with self._state_lock:
             self._running.add(samp_id)
+        triggered_alarms: list[dict[str, Any]] = []
+
+        def _on_written(s_id: int, s_name: str, s_at: int, batches: list[tuple[str, str, list[tuple[str, dict[str, Any]]]]]) -> None:
+            try:
+                found = self.threshold_engine.evaluate_and_push(
+                    samp_id=s_id,
+                    samp_name=s_name,
+                    sampled_at=s_at,
+                    written_batches=batches,
+                )
+                if found:
+                    triggered_alarms.extend(found)
+            except Exception as exc:
+                LOGGER.warning("阈值越限评估异常 samp_id=%s: %s", s_id, exc)
+
         try:
             with self._lock_for(samp_id):
-                result = self.store.run_sample(samp_id, ts)
+                result = self.store.run_sample(samp_id, ts, on_rows_written=_on_written)
         except Exception as exc:
             duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
             err_text = str(exc)
@@ -135,9 +153,11 @@ class SamplingScheduler:
                 sampled_at=result["sampled_at"],
                 rows_written=result["rows_written"],
                 duration_ms=duration_ms,
-                message=f"{tbl_label} (+{result['rows_written']})",
+                message=f"{tbl_label} (+{result['rows_written']})" + (f" · 越限 {len(triggered_alarms)}" if triggered_alarms else ""),
                 error=None,
             )
+            if triggered_alarms:
+                result["threshold_alarms"] = len(triggered_alarms)
             return result
 
     # ===================== 非阻塞 API 触发作业管理 =====================
@@ -429,6 +449,7 @@ class SamplingScheduler:
                 started = time.monotonic()
                 try:
                     self.tick(force_once=False)
+                    self.retention_manager.maybe_auto_run()
                 except Exception as exc:
                     LOGGER.warning("调度循环异常: %s", exc)
                     self.runtime_store.update_cycle_error(self._pid, str(exc))
@@ -454,6 +475,7 @@ class SamplingScheduler:
         if thread is not None and thread.is_alive():
             thread.join(timeout=10)
         self._thread = None
+        self.threshold_engine.shutdown()
 
     def mark_disabled(self) -> None:
         self._local_enabled = False

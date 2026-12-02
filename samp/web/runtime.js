@@ -13,18 +13,29 @@
     formatBytes,
     formatStartModeSummary,
     syncAlarmsFromStatus,
+    buildThresholdQueryUrl,
     initChrome,
     onLangChange,
     onThemeChange
   } = window.SAMP;
 
   const state = {
-    activeTab: location.hash === "#storage" ? "storage" : location.hash === "#logs" ? "logs" : "status",
+    activeTab:
+      location.hash === "#storage"
+        ? "storage"
+        : location.hash === "#logs"
+        ? "logs"
+        : location.hash === "#alarms"
+        ? "alarms"
+        : "status",
     statusData: null,
     logs: [],
     storage: null,
+    alarms: [],
     statusFilter: "all",
     logFilter: "all",
+    alarmStatusFilter: "all",
+    alarmDefFilter: "",
     inspectPath: ""
   };
 
@@ -38,10 +49,22 @@
     $("status-filter").classList.toggle("hidden", tab !== "status");
     $("pane-logs").classList.toggle("hidden", tab !== "logs");
     $("pane-storage").classList.toggle("hidden", tab !== "storage");
+    $("retention-bar")?.classList.toggle("hidden", tab !== "storage");
+    $("pane-alarms")?.classList.toggle("hidden", tab !== "alarms");
+    $("webhook-bar")?.classList.toggle("hidden", tab !== "alarms");
     $("log-filter").classList.toggle("hidden", tab !== "logs");
+    $("alarm-status-filter")?.classList.toggle("hidden", tab !== "alarms");
+    $("alarm-def-filter")?.classList.toggle("hidden", tab !== "alarms");
     if (tab === "status") renderSparkline();
     if (tab === "logs") loadLogs();
-    if (tab === "storage") loadStorage();
+    if (tab === "storage") {
+      loadStorage();
+      loadRetentionPolicy();
+    }
+    if (tab === "alarms") {
+      loadWebhookConfig();
+      loadThresholdAlarms();
+    }
   }
 
   function formatCountdown(nextTs, item = null) {
@@ -200,6 +223,17 @@
         const years = item.result_years?.length ? item.result_years.join(", ") : t("empty.dash");
         const itemBadge =
           item.item_count > 1 ? ` <span class="badge ok">${esc(t("def.item_count", { n: item.item_count }))}</span>` : "";
+        const threshBadge =
+          (item.threshold_rule_count || 0) > 0
+            ? ` <span class="badge warn">${esc(t("def.thresh_badge", { n: item.threshold_rule_count }))}</span>`
+            : "";
+        const unackedForItem = (state.statusData?.threshold_alarms_recent || []).filter(
+          (a) => Number(a.samp_id) === Number(item.id)
+        ).length;
+        const unackedLink =
+          unackedForItem > 0
+            ? ` <a href="#alarms" class="badge danger" data-jump-alarms="1">${esc(t("dash.tab_alarms"))} ${unackedForItem}</a>`
+            : "";
 
         let msgHtml = `<span class="text-muted">${esc(t("state.idle"))}</span>`;
         if (item.last_status === "error") {
@@ -207,6 +241,7 @@
         } else if (item.last_status === "ok") {
           msgHtml = `<span class="badge ok">${esc(t("state.ok"))}</span> <span class="mono">+${esc(item.last_rows_written ?? 0)}</span>`;
         }
+        msgHtml += unackedLink;
 
         const durText =
           item.last_duration_ms !== null && item.last_duration_ms !== undefined
@@ -215,7 +250,7 @@
 
         return `
           <tr>
-            <td><strong>${esc(item.name)}</strong>${itemBadge}</td>
+            <td><strong>${esc(item.name)}</strong>${itemBadge}${threshBadge}</td>
             <td>${enabledBadge}</td>
             <td class="cell-ellipsis-sm" title="${esc(modeInfo.title)}">${modeCell}</td>
             <td class="mono">${esc(item.source_table)}</td>
@@ -416,6 +451,213 @@
       if (state.activeTab === "storage" && state.storage) {
         renderStorageTable();
       }
+      const unacked = Number(data.threshold_alarms_unacked || 0);
+      const tabBadge = $("rt-alarm-tab-badge");
+      if (tabBadge) {
+        tabBadge.textContent = String(unacked);
+        tabBadge.classList.toggle("hidden", unacked <= 0);
+      }
+      renderAlarmDefFilterOptions();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  function renderAlarmDefFilterOptions() {
+    const sel = $("alarm-def-filter");
+    if (!sel) return;
+    const prev = state.alarmDefFilter || "";
+    const items = state.statusData?.items || [];
+    sel.innerHTML =
+      `<option value="">${esc(t("rt.alarm_filter_def_all"))}</option>` +
+      items.map((it) => `<option value="${it.id}">${esc(it.name)}</option>`).join("");
+    sel.value = prev;
+  }
+
+  /* ===================== 滚动归档与保留期策略 ===================== */
+  function _collectRetentionPayload() {
+    return {
+      enabled: $("ret-enabled").checked,
+      max_age_days: Math.max(0, Number($("ret-days").value || 0)),
+      max_total_mb: Math.max(0, Number($("ret-mb").value || 0)),
+      protect_current_year: $("ret-protect-year").checked,
+      orphans_only: $("ret-orphans-only").checked,
+      archive_enabled: $("ret-archive").checked,
+      archive_dir: $("ret-dir").value.trim(),
+      archive_mode: $("ret-mode").value || "copy",
+      interval_minutes: Math.max(1, Number($("ret-interval").value || 60))
+    };
+  }
+
+  async function loadRetentionPolicy() {
+    if (!$("retention-bar")) return;
+    try {
+      const res = await api("/api/settings/retention");
+      const p = res.policy || {};
+      $("ret-enabled").checked = Boolean(p.enabled);
+      $("ret-days").value = p.max_age_days ?? 0;
+      $("ret-mb").value = p.max_total_mb ?? 0;
+      $("ret-protect-year").checked = p.protect_current_year !== false;
+      $("ret-orphans-only").checked = Boolean(p.orphans_only);
+      $("ret-archive").checked = Boolean(p.archive_enabled);
+      $("ret-dir").value = p.archive_dir || "";
+      $("ret-mode").value = p.archive_mode || "copy";
+      $("ret-interval").value = p.interval_minutes ?? 60;
+      const last = (res.recent_logs || [])[0];
+      if ($("ret-last-meta")) {
+        $("ret-last-meta").textContent = last
+          ? `${formatTime(last.time, true)} · ${t("rt.ret_done", {
+              tag: last.dry_run ? "[DRY] " : "",
+              archived: last.archived_count,
+              deleted: last.deleted_count,
+              freed: formatBytes(last.freed_bytes || 0)
+            })}`
+          : t("empty.dash");
+      }
+    } catch {}
+  }
+
+  async function saveRetentionPolicy() {
+    try {
+      await api("/api/settings/retention", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(_collectRetentionPayload())
+      });
+      toast(t("rt.ret_saved"), "ok");
+      loadRetentionPolicy();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function runRetentionNow(dryRun) {
+    if (!dryRun) {
+      const ok = await confirmModal({
+        title: t("rt.ret_run_now"),
+        body: `${t("rt.ret_days")}: ${$("ret-days").value} / ${t("rt.ret_mb")}: ${$("ret-mb").value} / ${t("rt.ret_archive")}: ${$("ret-dir").value || "—"}`,
+        confirmText: t("rt.ret_run_now")
+      });
+      if (!ok) return;
+    }
+    try {
+      const res = await api("/api/retention/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: dryRun, policy: _collectRetentionPayload() })
+      });
+      toast(
+        t("rt.ret_done", {
+          tag: dryRun ? "[DRY] " : "",
+          archived: res.archived_count,
+          deleted: res.deleted_count,
+          freed: formatBytes(res.freed_bytes || 0)
+        }),
+        res.status === "error" ? "error" : "ok"
+      );
+      await Promise.all([loadRetentionPolicy(), loadStorage(), loadStatus()]);
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  /* ===================== Webhook 配置与越限告警表 ===================== */
+  async function loadWebhookConfig() {
+    if (!$("webhook-bar")) return;
+    try {
+      const cfg = await api("/api/settings/webhook");
+      $("wh-enabled").checked = Boolean(cfg.enabled);
+      $("wh-url").value = cfg.url || "";
+      $("wh-secret").value = cfg.secret || "";
+    } catch {}
+  }
+
+  async function saveWebhookConfig() {
+    try {
+      await api("/api/settings/webhook", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: $("wh-enabled").checked,
+          url: $("wh-url").value.trim(),
+          secret: $("wh-secret").value.trim(),
+          timeout_seconds: 5
+        })
+      });
+      toast(t("rt.wh_saved"), "ok");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function testWebhookPush() {
+    try {
+      const res = await api("/api/settings/webhook/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: $("wh-url").value.trim(),
+          secret: $("wh-secret").value.trim(),
+          timeout_seconds: 5
+        })
+      });
+      toast(res.ok ? t("rt.wh_test_ok") : t("rt.wh_test_err", { detail: res.detail || "" }), res.ok ? "ok" : "error");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  function renderThresholdAlarmsTable() {
+    const tbody = $("alarms-tbody");
+    if (!tbody) return;
+    const rows = state.alarms || [];
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${esc(t("empty.dash"))}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows
+      .map((a) => {
+        const bound = a.direction === "high" ? `> ${a.max_value}` : `< ${a.min_value}`;
+        const sevCls = a.severity === "critical" ? "danger" : "warn";
+        const whCls = a.webhook_status === "ok" ? "ok" : a.webhook_status === "error" ? "danger" : "";
+        const curveUrl = buildThresholdQueryUrl ? buildThresholdQueryUrl(a) : `/query?id=${a.samp_id}`;
+        return `
+          <tr class="${a.acked ? "" : "row-error"}">
+            <td class="num mono">${esc(formatTime(a.time, true))}</td>
+            <td><strong>${esc(a.samp_name)}</strong> <span class="mono text-muted">${esc(a.table_name || "")}</span></td>
+            <td class="mono">${esc(a.field)}</td>
+            <td class="mono">${esc(a.row_key)}</td>
+            <td class="num mono"><strong class="text-danger">${esc(a.value)}</strong> <span class="text-muted">(${esc(bound)})</span></td>
+            <td><span class="badge ${sevCls}">${esc(t(a.severity === "critical" ? "sev.critical" : "sev.warn"))}</span></td>
+            <td><span class="badge ${whCls}" title="${esc(a.webhook_detail || "")}">${esc(a.webhook_status || "skip")}</span></td>
+            <td class="sticky-actions">
+              <div class="cell-actions">
+                <a class="btn xs icon-only" href="${esc(curveUrl)}" title="${esc(t("alarm.view_curve"))}">${ICONS.chart}</a>
+                ${
+                  a.acked
+                    ? `<span class="badge ok">${esc(t("rt.alarm_acked"))}</span>`
+                    : `<button type="button" class="btn xs" data-ack-alarm="${a.id}">${esc(t("alarm.ack"))}</button>`
+                }
+              </div>
+            </td>
+          </tr>`;
+      })
+      .join("");
+  }
+
+  async function loadThresholdAlarms() {
+    try {
+      const qs = new URLSearchParams({ limit: "200" });
+      if (state.alarmStatusFilter === "unacked") qs.set("only_unacked", "true");
+      if (state.alarmDefFilter) qs.set("samp_id", state.alarmDefFilter);
+      const res = await api(`/api/alarms/thresholds?${qs.toString()}`);
+      state.alarms = res.items || [];
+      renderThresholdAlarmsTable();
+      const tabBadge = $("rt-alarm-tab-badge");
+      if (tabBadge) {
+        tabBadge.textContent = String(res.unacked || 0);
+        tabBadge.classList.toggle("hidden", (res.unacked || 0) <= 0);
+      }
     } catch (err) {
       toast(err.message, "error");
     }
@@ -511,11 +753,99 @@
       state.logFilter = e.target.value;
       loadLogs();
     });
+    $("alarm-status-filter")?.addEventListener("change", (e) => {
+      state.alarmStatusFilter = e.target.value;
+      loadThresholdAlarms();
+    });
+    $("alarm-def-filter")?.addEventListener("change", (e) => {
+      state.alarmDefFilter = e.target.value;
+      loadThresholdAlarms();
+    });
     $("btn-sample-all").addEventListener("click", sampleAll);
     $("btn-refresh").addEventListener("click", () => {
       loadStatus();
       if (state.activeTab === "logs") loadLogs();
-      if (state.activeTab === "storage") loadStorage();
+      if (state.activeTab === "storage") {
+        loadStorage();
+        loadRetentionPolicy();
+      }
+      if (state.activeTab === "alarms") {
+        loadWebhookConfig();
+        loadThresholdAlarms();
+      }
+    });
+    $("btn-ret-save")?.addEventListener("click", saveRetentionPolicy);
+    $("btn-ret-dry")?.addEventListener("click", () => runRetentionNow(true));
+    $("btn-ret-run")?.addEventListener("click", () => runRetentionNow(false));
+    const openRetentionLogsModal = async () => {
+      const bd = $("ret-logs-backdrop");
+      const tbody = $("ret-logs-tbody");
+      if (!bd || !tbody) return;
+      try {
+        const res = await api("/api/retention/logs?limit=30");
+        const list = res.logs || [];
+        if (!list.length) {
+          tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">${esc(t("empty.dash"))}</td></tr>`;
+        } else {
+          tbody.innerHTML = list
+            .map((lg) => {
+              const d = lg.detail || {};
+              const parts = [];
+              if ((d.archived || []).length) parts.push(`冷备: ${d.archived.map((x) => x.path).join(", ")}`);
+              if ((d.deleted || []).length) parts.push(`清理: ${d.deleted.map((x) => x.path).join(", ")}`);
+              if ((d.errors || []).length) parts.push(`错误: ${d.errors.join("; ")}`);
+              const summary = parts.join(" | ") || t("empty.dash");
+              return `
+                <tr>
+                  <td class="num mono">${esc(formatTime(lg.time, true))}</td>
+                  <td><span class="badge ${lg.dry_run ? "warn" : "muted"}">${esc(lg.dry_run ? "DRY" : lg.trigger)}</span></td>
+                  <td><span class="badge ${lg.status === "ok" ? "ok" : "danger"}">${esc(lg.status)}</span></td>
+                  <td class="num mono">${lg.archived_count}</td>
+                  <td class="num mono">${lg.deleted_count}</td>
+                  <td class="num mono">${esc(formatBytes(lg.freed_bytes || 0))}</td>
+                  <td class="cell-ellipsis" title="${esc(summary)}">${esc(summary)}</td>
+                </tr>`;
+            })
+            .join("");
+        }
+        bd.classList.add("open");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
+    $("btn-ret-logs")?.addEventListener("click", openRetentionLogsModal);
+    $("ret-last-meta")?.addEventListener("click", openRetentionLogsModal);
+    $("ret-logs-close")?.addEventListener("click", () => $("ret-logs-backdrop")?.classList.remove("open"));
+    $("ret-logs-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === $("ret-logs-backdrop")) $("ret-logs-backdrop").classList.remove("open");
+    });
+    $("status-tbody").addEventListener("click", (e) => {
+      if (e.target.closest("[data-jump-alarms]")) {
+        e.preventDefault();
+        location.hash = "#alarms";
+        setTab("alarms");
+      }
+    });
+    $("btn-wh-save")?.addEventListener("click", saveWebhookConfig);
+    $("btn-wh-test")?.addEventListener("click", testWebhookPush);
+    $("btn-alarms-ack-all")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/alarms/thresholds/ack-all", { method: "POST" });
+        toast(t("rt.alarm_ack_all_done", { n: res.acked || 0 }), "ok");
+        await Promise.all([loadThresholdAlarms(), loadStatus()]);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("alarms-tbody")?.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-ack-alarm]");
+      if (!btn) return;
+      try {
+        await api(`/api/alarms/thresholds/${btn.dataset.ackAlarm}/ack`, { method: "POST" });
+        await Promise.all([loadThresholdAlarms(), loadStatus()]);
+      } catch (err) {
+        toast(err.message, "error");
+      }
     });
     $("status-tbody").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-act]");
@@ -551,11 +881,6 @@
     $("inspect-db-backdrop").addEventListener("click", (e) => {
       if (e.target === $("inspect-db-backdrop")) closeInspectModal();
     });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("inspect-db-backdrop").classList.contains("open")) {
-        $("inspect-db-backdrop").classList.remove("open");
-      }
-    });
     window.addEventListener("resize", () => {
       if (state.activeTab === "status") renderSparkline();
     });
@@ -568,6 +893,8 @@
       renderStatusTable();
       renderLogsTable();
       renderStorageTable();
+      renderThresholdAlarmsTable();
+      renderAlarmDefFilterOptions();
     });
   }
 
@@ -579,9 +906,17 @@
   if (inspectParam) {
     setTimeout(() => openInspectDb(inspectParam), 260);
   }
-  setInterval(() => {
+  const refreshActiveTab = () => {
     loadStatus();
     if (state.activeTab === "logs") loadLogs();
     if (state.activeTab === "storage") loadStorage();
+    if (state.activeTab === "alarms") loadThresholdAlarms();
+  };
+  setInterval(() => {
+    if (!document.hidden) refreshActiveTab();
   }, 15000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshActiveTab();
+  });
+  window.addEventListener("samp:auth-changed", () => refreshActiveTab());
 })();

@@ -149,7 +149,7 @@
     const cb = $("q-diff-prev");
     const wrap = $("q-diff-wrap");
     const badge = $("q-diff-badge");
-    const available = prevTs !== null;
+    const available = prevTs !== null && state.viewMode !== "chart";
     cb.disabled = !available;
     wrap.classList.toggle("disabled", !available);
     if (!available) {
@@ -188,6 +188,7 @@
     $("q-view-modes").querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.view === mode);
     });
+    syncDiffControls();
     if (mode !== "table") {
       requestAnimationFrame(() => state.chart?.draw());
     }
@@ -604,10 +605,12 @@
     });
 
     const syncThresholds = () => {
+      state.userEditedRef = true;
       state.chart?.setThresholds({ low: $("q-ref-low").value, high: $("q-ref-high").value });
     };
     $("q-ref-low").addEventListener("input", syncThresholds);
     $("q-ref-high").addEventListener("input", syncThresholds);
+    $("btn-sync-thresh")?.addEventListener("click", () => applyDefinitionThresholds(true));
 
     // 曲线视图模式切换（同轴 / 归一化 / 分轨）
     $("chart-modes").addEventListener("click", (e) => {
@@ -707,8 +710,10 @@
       state.prevSnapRows = null;
       state.sortCol = null;
       state.availableTimes = [];
+      state.userEditedRef = false;
       renderSnapTimes();
       await renderItemSelect(currentDefinition(), null, false);
+      applyDefinitionThresholds(false);
       state.selectedKeys.clear();
       state.availableKeys = [];
       renderKeyMenu();
@@ -723,6 +728,7 @@
       state.availableTimes = [];
       renderSnapTimes();
       await loadItemSchema(currentDefinition(), currentItem(), false);
+      if (!state.userEditedRef) applyDefinitionThresholds(false);
       state.selectedKeys.clear();
       state.availableKeys = [];
       renderKeyMenu();
@@ -787,12 +793,42 @@
     });
   }
 
+  function applyDefinitionThresholds(force = false) {
+    const def = currentDefinition();
+    const rules = (def?.threshold_rules || []).filter((r) => r.enabled !== false);
+    const btn = $("btn-sync-thresh");
+    if (btn) btn.classList.toggle("hidden", !rules.length);
+    if (!rules.length) {
+      if (force) {
+        $("q-ref-low").value = "";
+        $("q-ref-high").value = "";
+        state.chart?.setThresholds({ low: "", high: "" });
+      }
+      return;
+    }
+    if (!force && state.userEditedRef) return;
+    const item = currentItem();
+    const curTbl = (item?.target_table || item?.source_table || "").trim();
+    const scopedRules = rules.filter((r) => !r.table_name || !curTbl || r.table_name === curTbl);
+    const pool = scopedRules.length ? scopedRules : rules;
+    const selected = checkedFields($("q-fields"));
+    const matched =
+      pool.find((r) => selected.length === 1 && r.field === selected[0]) ||
+      pool.find((r) => selected.includes(r.field)) ||
+      pool[0];
+    if (!matched) return;
+    $("q-ref-low").value = matched.min_value ?? "";
+    $("q-ref-high").value = matched.max_value ?? "";
+    state.chart?.setThresholds({ low: $("q-ref-low").value, high: $("q-ref-high").value });
+  }
+
   initChrome();
   state.chart = new window.SAMPChart.TimeSeriesChart($("trend-canvas"), $("chart-legend"));
   bindEvents();
 
   const urlParams = new URLSearchParams(location.search);
   const paramId = urlParams.get("id");
+  const paramField = urlParams.get("field");
   const paramRange = urlParams.get("range") || "hour";
   const paramMode = urlParams.get("mode");
   const paramView = urlParams.get("view");
@@ -807,12 +843,26 @@
     setViewMode(paramView);
   }
   if (paramRefLow !== null || paramRefHigh !== null) {
+    state.userEditedRef = true;
     if (paramRefLow !== null) $("q-ref-low").value = paramRefLow;
     if (paramRefHigh !== null) $("q-ref-high").value = paramRefHigh;
     state.chart.setThresholds({ low: $("q-ref-low").value, high: $("q-ref-high").value });
   }
 
+  $("q-fields").addEventListener("change", () => {
+    if (!state.userEditedRef) applyDefinitionThresholds(false);
+  });
+
   loadDefinitions(paramId).then(() => {
+    if (paramField && (state.itemSchema.fields || []).includes(paramField)) {
+      renderQueryFields([paramField]);
+    }
+    if (paramRefLow === null && paramRefHigh === null) {
+      applyDefinitionThresholds(false);
+    } else {
+      const def = currentDefinition();
+      $("btn-sync-thresh")?.classList.toggle("hidden", !(def?.threshold_rules || []).length);
+    }
     if (state.definitions.length) {
       runQuery(0, false, true);
     }

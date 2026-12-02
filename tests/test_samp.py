@@ -1332,6 +1332,10 @@ def test_manual_page_download_html_and_pdf_and_web_links(tmp_path):
         assert "SAMP 智能采样服务软件说明书" in r_online.text
         assert "项目背景、设计目的与产品特征" in r_online.text
         assert "项目总结" in r_online.text
+        assert 'data-page-format="A4"' in r_online.text
+        assert "size: A4 portrait" in r_online.text
+        assert 'class="a4-sheet a4-cover"' in r_online.text
+        assert 'class="a4-sheet a4-toc-page"' in r_online.text
         assert 'href="/manual/download/html"' in r_online.text
         assert 'href="/manual/download/pdf"' in r_online.text
         img_count = r_online.text.count("data:image/png;base64,") + r_online.text.count("data:image/jpeg;base64,")
@@ -1354,6 +1358,366 @@ def test_manual_page_download_html_and_pdf_and_web_links(tmp_path):
         assert "attachment" in cd_pdf and "filename*=" in cd_pdf
         assert r_pdf.content.startswith(b"%PDF-")
         assert len(r_pdf.content) > 50_000
+
+
+def test_retention_rolling_archive_age_and_capacity_policy(tmp_path):
+    """验证滚动冷备（copy/move）、按天数/容量清理、保护当年护栏、试跑预览与审计日志。"""
+    import time
+
+    root = tmp_path / "ws"
+    (root / "src").mkdir(parents=True)
+    src_db = root / "src" / "meter.db"
+    with sqlite3.connect(src_db) as conn:
+        conn.execute("CREATE TABLE meter (id INTEGER PRIMARY KEY, voltage REAL)")
+        conn.execute("INSERT INTO meter VALUES (1, 220.5)")
+
+    app = create_app(
+        definition_db="samp/samp_define.db",
+        source_db="src/meter.db",
+        result_dir="samp",
+        enable_scheduler=False,
+        root_dir=root,
+    )
+    store = app.state.store
+    cur_year = time.localtime().tm_year
+    t_old_2022 = calendar.timegm((2022, 6, 1, 12, 0, 0, 0, 0, 0))
+    t_old_2023 = calendar.timegm((2023, 6, 1, 12, 0, 0, 0, 0, 0))
+    t_now = calendar.timegm((cur_year, 6, 1, 12, 0, 0, 0, 0, 0))
+
+    with TestClient(app) as client:
+        d = client.post(
+            "/api/definitions",
+            json={
+                "name": "ret_pt",
+                "source_database": "src/meter.db",
+                "source_table": "meter",
+                "fields": ["voltage"],
+                "interval_seconds": 0,
+            },
+        ).json()
+        # 造出 2022、2023 与当年 3 个年度结果库
+        store.run_sample(d["id"], t_old_2022)
+        store.run_sample(d["id"], t_old_2023)
+        store.run_sample(d["id"], t_now)
+        assert len(store.list_result_databases()) == 3
+
+        # 1. 保存策略并试跑（dry_run=True 不得真删文件）
+        cold_dir = root / "cold_backup"
+        save_r = client.put(
+            "/api/settings/retention",
+            json={
+                "enabled": True,
+                "max_age_days": 30,
+                "max_total_mb": 0,
+                "protect_current_year": True,
+                "archive_enabled": True,
+                "archive_dir": "cold_backup",
+                "archive_mode": "copy",
+                "interval_minutes": 30,
+            },
+        )
+        assert save_r.status_code == 200, save_r.text
+
+        dry = client.post("/api/retention/run", json={"dry_run": True}).json()
+        assert dry["dry_run"] is True
+        assert dry["archived_count"] == 3
+        assert dry["deleted_count"] == 2  # 2022 与 2023 超期，当年受保护
+        assert len(store.list_result_databases()) == 3  # 试跑未删任何库
+
+        # 2. 正式执行：全部 3 个库先热冷备到 cold_backup，随后 2022/2023 超期库被安全清理，当年库保留
+        real = client.post("/api/retention/run", json={"dry_run": False}).json()
+        assert real["status"] == "ok"
+        assert real["archived_count"] == 3
+        assert real["deleted_count"] == 2
+        assert real["freed_bytes"] > 0
+        # 冷备目录下 3 个完整 SQLite 库均可打开读取
+        assert (cold_dir / f"samp/samp_ret_pt_2022.db").is_file()
+        assert (cold_dir / f"samp/samp_ret_pt_2023.db").is_file()
+        assert (cold_dir / f"samp/samp_ret_pt_{cur_year}.db").is_file()
+        with closing(sqlite3.connect(cold_dir / "samp/samp_ret_pt_2022.db")) as bconn:
+            cnt = bconn.execute("SELECT COUNT(*) FROM samp_ret_pt_2022").fetchone()[0]
+            assert cnt == 1
+        # 本地仅余当年活跃库
+        left = [it["year"] for it in store.list_result_databases()]
+        assert left == [cur_year]
+
+        # 3. 审计日志可查
+        logs = client.get("/api/retention/logs").json()["logs"]
+        assert len(logs) >= 2
+        assert logs[0]["dry_run"] is False
+
+
+def test_threshold_alarm_evaluation_cooldown_ack_and_webhook_push(tmp_path):
+    """验证采样点阈值配置、落盘瞬间越限检测、防抖冷却、HMAC Webhook 推送与确认消警。"""
+    import hashlib
+    import hmac
+    import json
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    received: list[tuple[dict[str, str], dict[str, Any]]] = []
+
+    class _HookHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            received.append(
+                (
+                    {k.lower(): v for k, v in self.headers.items()},
+                    {"raw": raw, "json": json.loads(raw.decode("utf-8"))},
+                )
+            )
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _HookHandler)
+    hook_url = f"http://127.0.0.1:{srv.server_address[1]}/hook"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        root = tmp_path / "ws"
+        (root / "src").mkdir(parents=True)
+        src_db = root / "src" / "bus.db"
+        with sqlite3.connect(src_db) as conn:
+            conn.execute("CREATE TABLE meter (id INTEGER PRIMARY KEY, voltage REAL)")
+            conn.executemany("INSERT INTO meter VALUES (?, ?)", [(1, 215.2), (2, 222.0), (3, 231.8)])
+
+        app = create_app(
+            definition_db="samp/samp_define.db",
+            source_db="src/bus.db",
+            result_dir="samp",
+            enable_scheduler=False,
+            root_dir=root,
+        )
+        with TestClient(app) as client:
+            # 1. 配置全局 Webhook 并测试推送
+            secret = "my-secret-key"
+            wh_save = client.put(
+                "/api/settings/webhook",
+                json={"enabled": True, "url": hook_url, "secret": secret, "timeout_seconds": 5},
+            )
+            assert wh_save.status_code == 200
+            wh_test = client.post("/api/settings/webhook/test").json()
+            assert wh_test["ok"] is True
+            assert len(received) == 1
+            assert received[0][1]["json"]["event"] == "samp.webhook.test"
+            expected_sig = "sha256=" + hmac.new(secret.encode(), received[0][1]["raw"], hashlib.sha256).hexdigest()
+            assert received[0][0].get("x-samp-signature") == expected_sig
+
+            # 2. 创建带阈值规则的采样点（218 <= voltage <= 226，冷却 300s）
+            created = client.post(
+                "/api/definitions",
+                json={
+                    "name": "bus_v",
+                    "source_database": "src/bus.db",
+                    "source_table": "meter",
+                    "fields": ["voltage"],
+                    "interval_seconds": 0,
+                    "threshold_rules": [
+                        {
+                            "field": "voltage",
+                            "min_value": 218.0,
+                            "max_value": 226.0,
+                            "severity": "critical",
+                            "cooldown_seconds": 300,
+                        }
+                    ],
+                },
+            ).json()
+            assert len(created["threshold_rules"]) == 1
+
+            # 3. 触发采样：row 1 (215.2 < 218) 与 row 3 (231.8 > 226) 瞬间产生 2 条越限告警并推送 Webhook
+            s1 = client.post(f"/api/sample/{created['id']}", params={"sampled_at": 1700001000}).json()
+            assert s1["threshold_alarms"] == 2
+
+            # 等待异步 Webhook 线程送达
+            deadline = time.time() + 5
+            while len(received) < 3 and time.time() < deadline:
+                time.sleep(0.05)
+            assert len(received) == 3
+            events = [item[1]["json"] for item in received[1:]]
+            assert {e["direction"] for e in events} == {"low", "high"}
+            assert all(e["event"] == "samp.threshold.alarm" and e["severity"] == "critical" for e in events)
+
+            # 4. 冷却窗口内再次采样（+60s < 300s）不重复刷告警
+            s2 = client.post(f"/api/sample/{created['id']}", params={"sampled_at": 1700001060}).json()
+            assert s2.get("threshold_alarms", 0) == 0
+
+            # 5. 查询告警列表与 /api/status 汇聚，执行单条与全部确认消警
+            alarms_res = client.get("/api/alarms/thresholds").json()
+            assert alarms_res["unacked"] == 2
+            assert len(alarms_res["items"]) == 2
+            st = client.get("/api/status").json()
+            assert st["threshold_alarms_unacked"] == 2
+
+            first_id = alarms_res["items"][0]["id"]
+            assert client.post(f"/api/alarms/thresholds/{first_id}/ack").json()["unacked"] == 1
+            assert client.post("/api/alarms/thresholds/ack-all").json()["unacked"] == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_lightweight_access_control_readonly_and_admin_auth(tmp_path):
+    """验证可选只读/管理员口令开关：未登录仅放行只读、拦截写操作；登录与 X-Admin-Token 放行；退出恢复只读。"""
+    root = tmp_path / "ws"
+    (root / "src").mkdir(parents=True)
+    src_db = root / "src" / "m.db"
+    with sqlite3.connect(src_db) as conn:
+        conn.execute("CREATE TABLE m (id INTEGER PRIMARY KEY, v REAL)")
+        conn.execute("INSERT INTO m VALUES (1, 10.0)")
+
+    app = create_app(
+        definition_db="samp/samp_define.db",
+        source_db="src/m.db",
+        result_dir="samp",
+        enable_scheduler=False,
+        root_dir=root,
+        admin_password="ops-password-2026",
+    )
+    with TestClient(app) as client:
+        # 1. 未登录处于只读模式：全部 GET 查询/页面/说明书放行，写操作一律 401
+        st = client.get("/api/auth/status").json()
+        assert st["enabled"] is True and st["read_only"] is True and st["authenticated"] is False
+        assert client.get("/api/status").status_code == 200
+        assert client.get("/api/definitions").status_code == 200
+        assert client.get("/dashboard").status_code == 200
+        assert client.get("/manual").status_code == 200
+
+        blocked = client.post(
+            "/api/definitions",
+            json={"name": "p1", "source_database": "src/m.db", "source_table": "m", "fields": ["v"]},
+        )
+        assert blocked.status_code == 401
+        assert blocked.json()["code"] == "ADMIN_AUTH_REQUIRED"
+
+        # 2. 口令错误拒绝登录
+        bad = client.post("/api/auth/login", json={"password": "wrong"})
+        assert bad.status_code == 401
+
+        # 3. 正确口令登录后 Cookie 自动生效，写操作全部放行
+        ok = client.post("/api/auth/login", json={"password": "ops-password-2026"})
+        assert ok.status_code == 200
+        token = ok.json()["token"]
+        assert ok.json()["authenticated"] is True and ok.json()["read_only"] is False
+
+        created = client.post(
+            "/api/definitions",
+            json={"name": "p1", "source_database": "src/m.db", "source_table": "m", "fields": ["v"]},
+        )
+        assert created.status_code == 200
+
+        # 4. 退出登录立即恢复只读拦截
+        out = client.post("/api/auth/logout")
+        assert out.status_code == 200 and out.json()["read_only"] is True
+        blocked2 = client.delete(f"/api/definitions/{created.json()['id']}")
+        assert blocked2.status_code == 401
+
+        # 5. 支持重新登录后通过 X-Admin-Token 请求头调用写接口，并支持关闭口令保护
+        tok2 = client.post("/api/auth/login", json={"password": "ops-password-2026"}).json()["token"]
+        client.cookies.clear()
+        del_r = client.delete(
+            f"/api/definitions/{created.json()['id']}",
+            headers={"X-Admin-Token": tok2},
+        )
+        assert del_r.status_code == 200
+        off = client.put(
+            "/api/auth/config",
+            json={"enabled": False},
+            headers={"X-Admin-Token": tok2},
+        )
+        assert off.status_code == 200 and off.json()["enabled"] is False
+        # 关闭后无需登录即可直接写
+        assert (
+            client.post(
+                "/api/definitions",
+                json={"name": "p2", "source_database": "src/m.db", "source_table": "m", "fields": ["v"]},
+            ).status_code
+            == 200
+        )
+
+
+def test_review_fixes_batch_delete_session_persistence_archive_overlap_and_dashboard_contract(tmp_path):
+    """回归验证本轮核心修复：批量删除清阈值、会话重启持久化、冷备活跃目录拦截、status 单查询与大屏接口契约。"""
+    from pathlib import Path
+
+    root = tmp_path / "ws"
+    (root / "src").mkdir(parents=True)
+    src_db = root / "src" / "m.db"
+    with sqlite3.connect(src_db) as conn:
+        conn.execute("CREATE TABLE m (id INTEGER PRIMARY KEY, v REAL)")
+        conn.execute("INSERT INTO m VALUES (1, 100.0)")
+
+    app1 = create_app(
+        definition_db="samp/samp_define.db",
+        source_db="src/m.db",
+        result_dir="samp",
+        enable_scheduler=False,
+        root_dir=root,
+        admin_password="persist-secret-2026",
+    )
+    with TestClient(app1) as c1:
+        tok = c1.post("/api/auth/login", json={"password": "persist-secret-2026"}).json()["token"]
+        # 创建带阈值规则且自定义 target_dir 的采样点
+        created = c1.post(
+            "/api/definitions",
+            json={
+                "name": "pt_custom",
+                "source_database": "src/m.db",
+                "source_table": "m",
+                "target_dir": "custom_out/sub",
+                "fields": ["v"],
+                "threshold_rules": [{"field": "v", "max_value": 50, "severity": "critical"}],
+            },
+        ).json()
+        sid = created["id"]
+        assert len(app1.state.scheduler.runtime_store.get_threshold_rules(sid)) == 1
+
+        # 冷备目录与活跃 target_dir 重叠必须被 400 拦截
+        bad_ret = c1.put(
+            "/api/settings/retention",
+            json={
+                "enabled": True,
+                "archive_enabled": True,
+                "archive_dir": "custom_out/sub",
+            },
+        )
+        assert bad_ret.status_code == 400
+
+        # batch-delete 必须同步清理 threshold_rules，不留孤儿规则
+        bd = c1.post("/api/definitions/batch-delete", json={"ids": [sid]})
+        assert bd.status_code == 200
+        assert app1.state.scheduler.runtime_store.get_threshold_rules(sid) == []
+
+        # status() 单查询重构后各项汇总字段保持完备
+        st = c1.get("/api/status").json()
+        assert st["definitions"] == 0 and st["enabled"] == 0 and "items" in st
+
+    # 模拟服务重启：重建全新 app 实例，既有 X-Admin-Token 会话仍从 SQLite 恢复有效
+    app2 = create_app(
+        definition_db="samp/samp_define.db",
+        source_db="src/m.db",
+        result_dir="samp",
+        enable_scheduler=False,
+        root_dir=root,
+    )
+    with TestClient(app2) as c2:
+        st_auth = c2.get("/api/auth/status", headers={"X-Admin-Token": tok}).json()
+        assert st_auth["enabled"] is True and st_auth["authenticated"] is True and st_auth["read_only"] is False
+
+    # 前端契约静态断言：dashboard.js 不再包含已失效接口 /api/definitions/batch/sample
+    dash_js = Path(__file__).resolve().parent.parent / "samp" / "web" / "dashboard.js"
+    dash_src = dash_js.read_text(encoding="utf-8")
+    assert "/api/definitions/batch/sample" not in dash_src
+    assert "/api/sample/all" in dash_src
+
+
 
 
 

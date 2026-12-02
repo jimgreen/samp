@@ -498,6 +498,32 @@
             <button type="button" id="btn-test-filter" class="btn" data-i18n="action.test_filter">试跑过滤</button>
           </div>
         </div>
+
+        <div class="form-row span-2">
+          <div class="input-inline" style="justify-content:space-between">
+            <label data-i18n="def.thresh_title">越限告警阈值</label>
+            <button type="button" id="btn-add-thresh" class="btn xs" data-i18n="def.thresh_add">+ 加规则</button>
+          </div>
+          <div class="thresh-box">
+            <table class="thresh-table">
+              <thead>
+                <tr>
+                  <th id="f-thresh-th-table" class="hidden" style="width:108px" data-i18n="def.thresh_table">子表</th>
+                  <th style="width:128px" data-i18n="def.thresh_field">字段</th>
+                  <th style="width:82px" data-i18n="def.thresh_min">下限</th>
+                  <th style="width:82px" data-i18n="def.thresh_max">上限</th>
+                  <th style="width:74px" data-i18n="def.thresh_sev">级别</th>
+                  <th style="width:74px" data-i18n="def.thresh_cool">冷却(s)</th>
+                  <th data-i18n="def.thresh_wh">专属 Webhook(可选)</th>
+                  <th style="width:34px"></th>
+                </tr>
+              </thead>
+              <tbody id="f-thresh-tbody">
+                <tr><td colspan="7" class="empty-cell" style="padding:8px!important">—</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
 
       <div class="preview-box">

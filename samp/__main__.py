@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 
 import uvicorn
 
@@ -20,6 +21,11 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=4, help="后台自动采样并发线程数")
     parser.add_argument("--no-scheduler", action="store_true", help="禁用 Web 进程内嵌调度器（搭配独立 samp.sampler 使用）")
     parser.add_argument("--no-align", action="store_true", help="禁用整周期时间对齐")
+    parser.add_argument(
+        "--admin-password",
+        default=os.environ.get("SAMP_ADMIN_PASSWORD", ""),
+        help="可选管理员口令；设置后未登录访客默认只读，需口令登录才能修改配置或执行写操作（也可通过 SAMP_ADMIN_PASSWORD 指定）",
+    )
     args = parser.parse_args()
     from .app import create_app
 
@@ -31,6 +37,7 @@ def main() -> None:
         workers=args.workers,
         align=not args.no_align,
         root_dir=args.root_dir,
+        admin_password=args.admin_password or None,
     )
     uvicorn.run(app, host=args.host, port=args.port)
 

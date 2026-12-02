@@ -1,54 +1,59 @@
-# SAMP Web
+# SAMP 智能采样服务（v0.2.0）
 
-旧版 EMS `sampdef`、`samp`/`autoloadrtdb` 与 `sampview` 的独立 Web/Python 实现。
+面向 SQLite 实时数据库（RTDB）的轻量级历史采样、调度监控、趋势查询与数据治理 Web/Python 服务，涵盖旧版 EMS `sampdef`、`samp`/`autoloadrtdb` 与 `sampview` 的全部能力并扩展生产治理闭环。
 
-- **采样定义 (`/definitions`)**：高密度主表管理 + 居中模态弹窗编辑器（含**整表采样双栏工作台**与整库批量建点向导），支持统一根目录相对路径、可折叠多级目录树选择、源库多后缀发现（`.db`/`.sqlite3`/`.sqlite`）、自定义目标目录与目标库名（按年模板/前缀/单库）、同一采样点挂载多条采集项（一库多表）、**全表字段 (`*`) 自动跟随源表加列**或手选字段+过滤条件实时试跑预览、周期快捷档位、批量启停、JSON 批量导入/导出、复制及改名/改目标路径时同步迁移已有结果库。
-- **自动采样与运维监控 (`/runtime`)**：统一 `SamplingScheduler` 支持整周期时间对齐、跨进程防双开调度租约与独立 `samp_runtime.db` 运行态/日志持久化（Web `--no-scheduler` 可直接监控独立 `samp.sampler` 进程）、按结果库路径分片并发写入、多表结果库元数据缓存及自定义子目录/孤儿库安全清理（别名 `/storage`）。
-- **采样查询 (`/query`)**：交互式 Canvas 2D 多量纲曲线图（支持**同轴 / 归一化 / 分轨堆叠**、缩放、平移、框选放大、十字准星真实值读数、图例开关、`NULL` 断点与表格点击联动定位）、**图+表 / 仅整表 / 仅曲线**三视图切换、**按采样时刻查看整表快照**、全表 `(*)` 自动展开与字段搜索/一键仅选数值列、同点多采集项/多表切换、多 `row_key` 对比筛选、SQLite 库内聚合（`avg`/`raw`/`max`/`min`/`last`）与原始点上限保护、实时自动刷新与流式全量 CSV 导出。
-- **界面规范**：左侧可拖拽调宽/吸附隐藏导航栏，内置全套 8 套官方主题预设（极简明亮 / 精密暗黑 / 便当盒网格 / 毛玻璃拟态 / 编辑杂志 / 科幻电光青 / 科幻赛博紫 / 科幻矩阵绿），支持简体中文（`zh-CN`）、英文（`en-US`）、俄文（`ru-RU`）实时多语言切换，零外部 CDN 依赖。
+## 核心功能
 
-## 启动
+- **监控大屏 (`/dashboard`)**：5 项核心 KPI、周期/定点/触发三路采样流向拓扑、最近 50 次采样耗时与写入趋势图（支持鼠标悬停准星与执行详情浮标）、4 榜单实时切换（实时流水 / 越限告警 / 热点采样点 / 存储 Top），以及顶栏一键全部采样与全局异常红点闭环。
+- **采样定义 (`/definitions`)**：高密度主表管理 + 单点多采集项（一库多表）编辑器 + **整表采样双栏工作台**；支持源库自动发现（`.db` / `.sqlite3` / `.sqlite`）、可折叠目录树、自定义目标目录与库名模板（按年分库 / 前缀 / 单库）、**全表字段 (`*`) 自动跟随源表加列**、可视化过滤条件构造与试跑预览、**越限告警阈值规则表**（多采集项自动显露子表列）、JSON 导入导出、批量操作以及改名/改路径同步迁移历史结果库。
+- **调度与运行监控 (`/runtime`)**：统一 `SamplingScheduler` 支持**周期整点对齐**、**按日/按周定点**、**内置/外部数据库标志位触发（自动复位）**与**同步/异步 REST API 触发**；跨进程防双开调度租约与独立 `samp_runtime.db` 持久化；内置 4 页签——运行状态（近 50 次 Sparkline、异常置顶）、执行日志（按状态筛选）、结果库管理（在线透视、VACUUM 压缩、安全清理、**滚动归档与保留期策略**热冷备/试跑/审计记录）、**越限告警**（全局 HMAC-SHA256 Webhook 推送与测试、按状态/采样点筛选、一键跳曲线复盘）。
+- **历史查询 (`/query`)**：交互式 Canvas 2D 多量纲曲线图（**同轴 / 归一化 / 分轨**、滚轮缩放、拖拽平移、`Shift` 拉框放大、十字准星读数、上下限参考线与采样点阈值规则自动联动）、**图+表 / 仅整表 / 仅曲线**三视图、**单时刻快照与对比上一时刻 Diff 高亮**、多子表与多 `row_key` 筛选、SQLite 库内聚合（`avg`/`raw`/`max`/`min`/`last`）、实时自动刷新、高清 PNG 与流式 UTF-8 BOM CSV 导出。
+- **轻量访问控制与离线交付**：可选只读/管理员口令保护（`--admin-password` / `SAMP_ADMIN_PASSWORD` 或顶栏锁按钮在线配置，SQLite 持久化会话重启不断线），值班大屏免登录看图、敏感写操作自动拦检；内置 16 套主题预设（7 浅 + 9 深）与简体中文 / English / Русский 三语实时切换，零外网 CDN 依赖。
+- **内置 A4 软件说明书 (`/manual`)**：全书 14 章、内嵌 38 张真实高清截图（6 大场景 28 步逐图实战教学），支持在线阅读、离线单文件 HTML（`/manual/download/html`）与 A4 标准打印版 PDF（`/manual/download/pdf`）一键下载。
+
+## 快速启动
 
 ```powershell
+# 1. 启动 Web 控制台 + 内置自动采样调度（默认监听 127.0.0.1:8877）
 python -m samp --host 127.0.0.1 --port 8877
+
+# 2. 按需指定工作根目录、并发线程或启用轻量管理员口令（值班大屏默认只读）
+python -m samp --root-dir D:\codex\workspace --db samp/samp_define.db --source-db source.db --result-dir samp --workers 4 --admin-password your-secret
 ```
 
-支持可选参数（默认以工作根目录 `--root-dir` / 环境变量 `SAMP_ROOT_DIR` 为基准使用相对路径）：
+浏览器打开 <http://127.0.0.1:8877/dashboard>（或 `/definitions`、`/runtime`、`/query`、`/manual`、`/docs`）。
+
+### 生产推荐：Web 与后台采样拆进程
 
 ```powershell
-python -m samp --root-dir D:\codex\workspace --db samp/samp_define.db --source-db source.db --result-dir samp --workers 4 --no-scheduler --no-align
-```
+# 进程 1：仅提供 Web 界面与 REST API（传入 --no-scheduler）
+python -m samp --host 0.0.0.0 --port 8877 --root-dir D:\codex\workspace --no-scheduler
 
-浏览器打开 <http://127.0.0.1:8877/definitions>。三个独立工作台地址为：`/definitions`、`/runtime`（含 `/storage` 快捷跳转）、`/query`。
-
-### 独立自动采样进程
-
-若希望 Web 与自动采样解耦，可在启动 Web 时传入 `--no-scheduler`，并单独运行：
-
-```powershell
+# 进程 2：独立后台调度采样进程（共享同一 root-dir 与定义库）
 python -m samp.sampler --root-dir D:\codex\workspace --workers 8
 ```
 
 ## 数据存储与 RTDB 互操作
 
-默认工作根目录为 `D:\codex\workspace`，可通过环境变量 `SAMP_ROOT_DIR` 或 `--root-dir` 修改；业务路径均保存为相对根目录的 POSIX 相对路径（例如 `samp/samp_define.db`、`source.db`、`realtime/meter.db`、`samp/`），便于跨环境迁移，并兼容历史绝对路径与 `SAMP_SQLITE_DIR`；可选环境变量 `SAMP_ALLOWED_SOURCE_DIRS` 用于限制允许访问的源库根目录（分号或逗号分隔）。
+默认工作根目录可通过 `--root-dir` 或环境变量 `SAMP_ROOT_DIR` 修改；业务路径均保存为相对根目录的 POSIX 路径，便于跨环境迁移（可选 `SAMP_ALLOWED_SOURCE_DIRS` 限制源库根目录）。
 
-- 定义库：`samp_define.db`（业务表 `samp_define`，含 `target_dir`、`target_name`、`items_json`）。
-- 结果库：默认 `samp/samp_采样点名_年份.db`，也支持自定义相对根目录的 `target_dir` 与 `target_name`（前缀、含 `{year}` 模板或固定 `.db` 单库模式）；同一采样点可挂载多条采集项（一库多表：首项默认写库同名表，其余项各自写入独立业务表），按源表列类型 `INTEGER`/`REAL`/`TEXT` 保真建列，内置 `(sample_time, row_key)` 主键及表专属 `(row_key, sample_time)` 索引。
-- 建表与加列在同一事务中同步更新 `rtdb_schema_*` 结构定义（覆盖库内全部业务表），启动时自动为历史库补登记，支持原生 SQLite 布局的 RTDB 只读打开。
+- **配置库**：`samp_define.db`（存 `samp_define` 采样定义，兼容旧版 RTDB 结构）。
+- **运行态与治理库**：`samp_runtime.db`（独立存放调度心跳、执行日志、阈值规则与越限告警、滚动归档策略与审计日志、管理员会话哈希，不污染业务配置库）。
+- **结果库**：默认按年分库 `samp/samp_<采样点名>_<年份>.db`，支持自定义目录、前缀、`{year}` 模板或单库 `.db`；同一采样点可挂载多条采集项（一库多表），按源表列类型 `INTEGER`/`REAL`/`TEXT` 保真建列，内置 `(sample_time, row_key)` 联合主键与 `(row_key, sample_time)` 索引，并同步维护 `rtdb_schema_*` 元信息表，支持原生 SQLite 布局的 RTDB 直接打开。
 
 ## 过滤条件语法
 
-采样定义的 `filter` 支持白名单安全比较与集合过滤，子句可用 `and` 或 `,` 连接：
+采样定义的 `filter` 支持白名单安全比较、模糊匹配、判空与集合过滤（后端严格语法校验并转参数化 SQL）：
 
 ```text
-status=1 and voltage>=200 and code in (10, 20) and label != 'off'
+status=1 and voltage>=200 and code in (10, 20) and unit like 'INV-%' and remark is not null
 ```
 
-## 测试
+## 测试与文档
 
 ```powershell
 python -m pytest -q
 ```
 
-API 文档见 `/docs`，完整功能说明见 [`docs/samp功能说明.html`](docs/samp功能说明.html)。
+- 在线交互式接口文档：`/docs`
+- A4 完整软件说明书（14 章 · 38 图）：[`docs/SAMP软件说明书.html`](docs/SAMP软件说明书.html) / [`docs/SAMP软件说明书.pdf`](docs/SAMP软件说明书.pdf)（Web 端直达 `/manual`）

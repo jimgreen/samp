@@ -4276,3 +4276,250 @@ body.bridge-page .modal {
     width: 140px;
   }
 }
+
+/* ===================== 轻量访问控制锁按钮与只读态 ===================== */
+.auth-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.auth-pill:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.auth-pill.is-readonly {
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  color: var(--warn);
+}
+
+.auth-pill.is-admin {
+  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  color: var(--ok);
+}
+
+/* 只读锁定时全站写操作给出清晰轻量视觉反馈（点击仍可直接唤起登录弹窗） */
+html[data-read-only="1"] #btn-new,
+html[data-read-only="1"] #btn-table-sample,
+html[data-read-only="1"] #btn-import-json,
+html[data-read-only="1"] #btn-sample-all,
+html[data-read-only="1"] #btn-dash-sample-all,
+html[data-read-only="1"] #btn-ret-save,
+html[data-read-only="1"] #btn-ret-run,
+html[data-read-only="1"] #btn-wh-save,
+html[data-read-only="1"] #btn-alarms-ack-all,
+html[data-read-only="1"] [data-act="sample"],
+html[data-read-only="1"] [data-act="toggle"],
+html[data-read-only="1"] [data-act="delete"],
+html[data-read-only="1"] [data-vacuum-db],
+html[data-read-only="1"] [data-del-db],
+html[data-read-only="1"] [data-ack-alarm] {
+  opacity: 0.7;
+  border-style: dashed;
+}
+
+.policy-log-link {
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+.policy-log-link:hover {
+  color: var(--accent);
+}
+
+.auth-modal-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.auth-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: var(--border);
+  background: var(--bg-subtle);
+}
+
+/* ===================== 紧凑治理策略条（归档保留期 / Webhook） ===================== */
+.policy-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: var(--border);
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.policy-bar .ctrl-num {
+  width: 68px;
+}
+
+.policy-bar .ctrl-dir {
+  width: 160px;
+}
+
+.policy-bar .ctrl-url {
+  width: 240px;
+}
+
+.policy-bar .ctrl-secret {
+  width: 130px;
+}
+
+.policy-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.policy-check input {
+  margin: 0;
+}
+
+.policy-status-text {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.policy-sep {
+  display: inline-block;
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--border-strong);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  margin-left: 4px;
+  border-radius: 9999px;
+  background: var(--danger);
+  color: #fff;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+/* ===================== 编辑器内嵌阈值规则表（单元格垂直居中 + 无独立边框） ===================== */
+.thresh-box {
+  border: var(--border);
+  border-radius: min(var(--radius-card), 8px);
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+.thresh-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.thresh-table th,
+.thresh-table td {
+  vertical-align: middle;
+  border-bottom: var(--border);
+  border-right: var(--border);
+}
+
+.thresh-table th:last-child,
+.thresh-table td:last-child {
+  border-right: 0;
+}
+
+.thresh-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.thresh-table th {
+  height: 28px;
+  padding: 0 7px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.thresh-table td {
+  height: 28px;
+  padding: 0;
+}
+
+.thresh-table td.cell-act {
+  text-align: center;
+  width: 34px;
+}
+
+.thresh-table td .cell-ctrl {
+  width: 100%;
+  height: 28px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  outline: none;
+  display: block;
+}
+
+.thresh-table td .cell-ctrl:hover {
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+.thresh-table td .cell-ctrl:focus {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
+.thresh-table td select.cell-ctrl {
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 28px;
+  padding: 0 18px 0 6px;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%238a96ad' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 5px center;
+  background-size: 11px 11px;
+}
+
+.thresh-table td select.cell-ctrl option {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+

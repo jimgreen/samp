@@ -220,6 +220,10 @@
           items.length > 1
             ? ` <span class="badge ok" title="${esc(items.map((it) => `${it.source_table}→${it.target_table || t("def.item_default_table")}`).join("; "))}">${esc(t("def.item_count", { n: items.length }))}</span>`
             : "";
+        const tRules = d.threshold_rules || [];
+        const threshBadge = tRules.length
+          ? ` <span class="badge warn" title="${esc(tRules.map((r) => `${r.field}[${r.min_value ?? "—"}~${r.max_value ?? "—"}]`).join(", "))}">${esc(t("def.thresh_badge", { n: tRules.length }))}</span>`
+          : "";
         const tablesStr = items.map((it) => it.source_table).join(", ");
         const isSingleWild = items.length === 1 && (items[0].fields || []).includes("*");
         const fieldsStr =
@@ -243,7 +247,7 @@
         return `
           <tr class="${checked ? "selected" : ""}" data-row-id="${d.id}">
             <td><input type="checkbox" class="row-check" data-id="${d.id}" ${checked ? "checked" : ""}></td>
-            <td><strong>${esc(d.samp_name)}</strong>${itemBadge}</td>
+            <td><strong>${esc(d.samp_name)}</strong>${itemBadge}${threshBadge}</td>
             <td class="mono cell-ellipsis-sm" title="${esc(tablesStr)}">${esc(tablesStr)}</td>
             <td class="mono cell-ellipsis" title="${esc(d.source_database)}">${esc(d.source_database)}</td>
             <td class="mono cell-ellipsis" title="${esc(targetStr)}">${esc(targetStr)}</td>
@@ -1237,6 +1241,7 @@
       filter: ""
     });
     await loadItemIntoForm(state.draftItems.length - 1, true);
+    renderThresholdRules();
   }
 
   async function removeDraftItem(idx) {
@@ -1248,6 +1253,7 @@
     state.draftItems.splice(idx, 1);
     const nextIdx = Math.min(idx, state.draftItems.length - 1);
     await loadItemIntoForm(nextIdx, false);
+    renderThresholdRules();
   }
 
   function renderFilterBuilderOptions(data) {
@@ -1335,6 +1341,10 @@
       state.sourceData.field_labels || {},
       kw
     );
+    if ((state.draftThresholdRules || []).length) {
+      syncThresholdRulesFromDom();
+      renderThresholdRules();
+    }
   }
 
   async function loadDrawerTables(targetTable = null, presetFields = null, autoSelectNumeric = false) {
@@ -1473,6 +1483,7 @@
       $("f-target-name").value = def.target_name || "";
       $("f-enabled").checked = Boolean(def.enabled);
       state.draftItems = buildDraftItems(def);
+      state.draftThresholdRules = (def.threshold_rules || []).map((r) => ({ ...r }));
     } else if (mode === "copy" && def) {
       $("drawer-title").textContent = t("def.drawer_copy");
       $("f-name").value = uniquePointName(def.samp_name);
@@ -1481,6 +1492,7 @@
       $("f-target-name").value = "";
       $("f-enabled").checked = false;
       state.draftItems = buildDraftItems(def);
+      state.draftThresholdRules = (def.threshold_rules || []).map((r) => ({ ...r }));
     } else {
       $("drawer-title").textContent = t("def.drawer_new");
       $("f-name").value = "";
@@ -1489,6 +1501,7 @@
       $("f-target-name").value = "";
       $("f-enabled").checked = true;
       state.draftItems = buildDraftItems(null);
+      state.draftThresholdRules = [];
     }
 
     $("preview-meta").textContent = t("empty.dash");
@@ -1501,10 +1514,118 @@
     $("drawer-backdrop").classList.add("open");
 
     await loadItemIntoForm(0, mode === "new");
+    renderThresholdRules();
     if (mode === "copy") {
       $("f-name").focus();
       $("f-name").select();
     }
+  }
+
+  function _collectThresholdFieldChoices() {
+    const set = new Set();
+    (state.sourceData?.fields || []).forEach((f) => {
+      if (f && f !== "row_key" && f !== "sample_time") set.add(f);
+    });
+    (state.draftItems || []).forEach((it) => {
+      (it.fields || []).forEach((f) => {
+        if (f && f !== "*" && f !== "row_key" && f !== "sample_time") set.add(f);
+      });
+    });
+    (state.draftThresholdRules || []).forEach((r) => {
+      if (r.field) set.add(r.field);
+    });
+    return [...set];
+  }
+
+  function _collectThresholdTableChoices() {
+    const set = new Set();
+    (state.draftItems || []).forEach((it) => {
+      const tbl = (it.target_table || it.source_table || "").trim();
+      if (tbl) set.add(tbl);
+    });
+    (state.draftThresholdRules || []).forEach((r) => {
+      if (r.table_name) set.add(r.table_name);
+    });
+    return [...set];
+  }
+
+  function _shouldShowThresholdTableCol() {
+    return (state.draftItems || []).length > 1 || (state.draftThresholdRules || []).some((r) => Boolean(r.table_name));
+  }
+
+  function syncThresholdRulesFromDom() {
+    const tbody = $("f-thresh-tbody");
+    if (!tbody) return [];
+    const rows = [...tbody.querySelectorAll("tr[data-rule-idx]")];
+    const out = [];
+    rows.forEach((tr, idx) => {
+      const tableName = (tr.querySelector("[data-k='table_name']")?.value || "").trim();
+      const field = (tr.querySelector("[data-k='field']")?.value || "").trim();
+      const minRaw = (tr.querySelector("[data-k='min_value']")?.value || "").trim();
+      const maxRaw = (tr.querySelector("[data-k='max_value']")?.value || "").trim();
+      const severity = tr.querySelector("[data-k='severity']")?.value || "warn";
+      const coolRaw = (tr.querySelector("[data-k='cooldown_seconds']")?.value || "60").trim();
+      const whUrl = (tr.querySelector("[data-k='webhook_url']")?.value || "").trim();
+      if (!field && !minRaw && !maxRaw) return;
+      out.push({
+        rule_id: `r${idx + 1}`,
+        table_name: tableName,
+        field,
+        min_value: minRaw === "" ? null : Number(minRaw),
+        max_value: maxRaw === "" ? null : Number(maxRaw),
+        severity,
+        cooldown_seconds: Math.max(0, Number(coolRaw || 0)),
+        webhook_url: whUrl,
+        enabled: true
+      });
+    });
+    state.draftThresholdRules = out;
+    return out;
+  }
+
+  function renderThresholdRules() {
+    const tbody = $("f-thresh-tbody");
+    if (!tbody) return;
+    const showTableCol = _shouldShowThresholdTableCol();
+    $("f-thresh-th-table")?.classList.toggle("hidden", !showTableCol);
+    const colCount = showTableCol ? 8 : 7;
+    const rules = state.draftThresholdRules || [];
+    if (!rules.length) {
+      tbody.innerHTML = `<tr><td colspan="${colCount}" class="empty-cell" style="padding:8px!important">${esc(t("empty.dash"))}</td></tr>`;
+      return;
+    }
+    const choices = _collectThresholdFieldChoices();
+    const tableChoices = _collectThresholdTableChoices();
+    tbody.innerHTML = rules
+      .map((r, idx) => {
+        const opts = choices.length
+          ? choices
+              .map((f) => `<option value="${esc(f)}" ${f === r.field ? "selected" : ""}>${esc(f)}</option>`)
+              .join("")
+          : `<option value="${esc(r.field || "")}">${esc(r.field || "—")}</option>`;
+        const tblCell = showTableCol
+          ? `<td><select class="cell-ctrl mono" data-k="table_name"><option value="">${esc(t("def.thresh_all_tables"))}</option>${tableChoices
+              .map((tb) => `<option value="${esc(tb)}" ${tb === (r.table_name || "") ? "selected" : ""}>${esc(tb)}</option>`)
+              .join("")}</select></td>`
+          : "";
+        return `
+          <tr data-rule-idx="${idx}">
+            ${tblCell}
+            <td><select class="cell-ctrl mono" data-k="field">${opts}</select></td>
+            <td><input type="number" step="any" class="cell-ctrl mono" data-k="min_value" value="${r.min_value ?? ""}" placeholder="—"></td>
+            <td><input type="number" step="any" class="cell-ctrl mono" data-k="max_value" value="${r.max_value ?? ""}" placeholder="—"></td>
+            <td>
+              <select class="cell-ctrl" data-k="severity">
+                <option value="warn" ${r.severity !== "critical" ? "selected" : ""}>${esc(t("sev.warn"))}</option>
+                <option value="critical" ${r.severity === "critical" ? "selected" : ""}>${esc(t("sev.critical"))}</option>
+              </select>
+            </td>
+            <td><input type="number" min="0" step="1" class="cell-ctrl mono" data-k="cooldown_seconds" value="${r.cooldown_seconds ?? 60}"></td>
+            <td><input type="url" class="cell-ctrl mono" data-k="webhook_url" value="${esc(r.webhook_url || "")}" placeholder="—"></td>
+            <td class="cell-act"><button type="button" class="btn ghost xs" data-del-thresh="${idx}" title="${esc(t("action.delete"))}">×</button></td>
+          </tr>`;
+      })
+      .join("");
   }
 
   function closeDrawer() {
@@ -1562,7 +1683,8 @@
       interval_seconds: Number($("f-interval").value || 0),
       filter: primary.filter || "",
       enabled: $("f-enabled").checked,
-      rename_results: targetChanged ? $("f-rename-migrate").checked : false
+      rename_results: targetChanged ? $("f-rename-migrate").checked : false,
+      threshold_rules: syncThresholdRulesFromDom()
     };
     try {
       const saved = await api(id ? `/api/definitions/${id}` : "/api/definitions", {
@@ -2542,6 +2664,32 @@
       else if (btn.dataset.act === "delete") deleteDefinition(id);
     });
 
+    $("btn-add-thresh")?.addEventListener("click", () => {
+      syncThresholdRulesFromDom();
+      const choices = _collectThresholdFieldChoices();
+      state.draftThresholdRules = state.draftThresholdRules || [];
+      state.draftThresholdRules.push({
+        rule_id: `r${state.draftThresholdRules.length + 1}`,
+        table_name: "",
+        field: choices[0] || "",
+        min_value: null,
+        max_value: null,
+        severity: "warn",
+        cooldown_seconds: 60,
+        webhook_url: "",
+        enabled: true
+      });
+      renderThresholdRules();
+    });
+    $("f-thresh-tbody")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-del-thresh]");
+      if (!btn) return;
+      syncThresholdRulesFromDom();
+      const idx = Number(btn.dataset.delThresh);
+      state.draftThresholdRules.splice(idx, 1);
+      renderThresholdRules();
+    });
+
     onLangChange(() => {
       renderMetrics();
       renderTable();
@@ -2575,5 +2723,11 @@
       openTableSample();
     }
   });
-  setInterval(loadAll, 15000);
+  setInterval(() => {
+    if (!document.hidden) loadAll();
+  }, 15000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) loadAll();
+  });
+  window.addEventListener("samp:auth-changed", () => loadAll());
 })();

@@ -11,11 +11,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .governance import AuthManager
 from .manual import ensure_manual_pdf_bytes, render_manual_download_html, render_manual_online_html
 from .scheduler import SamplingScheduler
 from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB, ROOT_DIR, SQLITE_DIR, Store
@@ -47,6 +48,50 @@ class DefinitionIn(BaseModel):
     filter: str = ""
     enabled: bool = True
     rename_results: bool = False
+    threshold_rules: list[dict[str, Any]] | None = None
+
+
+class RetentionPolicyIn(BaseModel):
+    enabled: bool = False
+    max_age_days: int = Field(default=0, ge=0)
+    max_total_mb: float = Field(default=0, ge=0)
+    protect_current_year: bool = True
+    orphans_only: bool = False
+    archive_enabled: bool = False
+    archive_dir: str = ""
+    archive_mode: str = "copy"  # copy | move
+    interval_minutes: int = Field(default=60, ge=1, le=10080)
+
+
+class RetentionRunIn(BaseModel):
+    dry_run: bool = False
+    policy: dict[str, Any] | None = None
+
+
+class WebhookConfigIn(BaseModel):
+    enabled: bool = False
+    url: str = ""
+    secret: str = ""
+    timeout_seconds: int = Field(default=5, ge=1, le=30)
+    custom_headers: dict[str, str] = Field(default_factory=dict)
+
+
+class WebhookTestIn(BaseModel):
+    url: str = ""
+    secret: str = ""
+    timeout_seconds: int = Field(default=5, ge=1, le=30)
+    custom_headers: dict[str, str] = Field(default_factory=dict)
+
+
+class AuthLoginIn(BaseModel):
+    password: str = ""
+
+
+class AuthConfigIn(BaseModel):
+    enabled: bool = False
+    new_password: str | None = None
+    current_password: str | None = None
+    read_only_default: bool = True
 
 
 class ImportDefinitionsIn(BaseModel):
@@ -123,12 +168,23 @@ def create_app(
     workers: int = 4,
     align: bool = True,
     root_dir: str | Path | None = None,
+    admin_password: str | None = None,
 ) -> FastAPI:
-    """构建 SAMP FastAPI 应用，统一托管配置、调度、查询与存储治理接口。"""
+    """构建 SAMP FastAPI 应用，统一托管配置、调度、查询、存储治理与访问控制接口。"""
     store = Store(definition_db, source_db, result_dir, root_dir=root_dir)
     scheduler = SamplingScheduler(store, workers=workers, align=align)
+    auth_manager = AuthManager(scheduler.runtime_store, initial_password=admin_password)
     if not enable_scheduler:
         scheduler.mark_disabled()
+
+    def _extract_token(request: Request) -> str | None:
+        tok = request.headers.get("X-Admin-Token", "").strip()
+        if tok:
+            return tok
+        auth_hdr = request.headers.get("Authorization", "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            return auth_hdr[7:].strip() or None
+        return request.cookies.get(AuthManager.COOKIE_NAME)
 
     async def execute_sample(samp_id: int, sampled_at: int | None = None, trigger: str = "manual") -> dict[str, Any]:
         return await asyncio.to_thread(scheduler.execute_sample, samp_id, sampled_at, trigger)
@@ -142,14 +198,17 @@ def create_app(
         finally:
             if enable_scheduler:
                 scheduler.stop()
+            else:
+                scheduler.threshold_engine.shutdown()
 
     app = FastAPI(title="SAMP 采样服务", version="0.2.0", lifespan=lifespan)
     app.state.store = store
     app.state.scheduler = scheduler
+    app.state.auth = auth_manager
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
     @app.get("/api/config")
-    def config(refresh: bool = False):
+    def config(request: Request, refresh: bool = False):
         return {
             "root_dir": store.root_dir.as_posix(),
             "default_source_db": store.to_relative_path(store.default_source_db),
@@ -160,16 +219,33 @@ def create_app(
             "directories": store.list_directories(refresh=refresh),
             "source_databases": store.list_source_databases(refresh=refresh),
             "target_dirs": store.list_target_dirs(refresh=refresh),
+            "auth": auth_manager.status(_extract_token(request)),
         }
 
     @app.get("/api/definitions")
     def definitions():
-        return store.list_definitions()
+        items = store.list_definitions()
+        rules_map = scheduler.runtime_store.get_all_threshold_rules()
+        for it in items:
+            it["threshold_rules"] = rules_map.get(int(it["id"]), [])
+        return items
 
     @app.post("/api/definitions")
     def create_definition(payload: DefinitionIn):
         try:
-            return store.upsert_definition(payload.model_dump())
+            data = payload.model_dump()
+            raw_rules = data.pop("threshold_rules", None)
+            if raw_rules is not None:
+                from .governance import normalize_threshold_rules
+                normalized_rules = normalize_threshold_rules(raw_rules)
+            else:
+                normalized_rules = None
+            created = store.upsert_definition(data)
+            if normalized_rules is not None:
+                created["threshold_rules"] = scheduler.threshold_engine.save_rules(int(created["id"]), normalized_rules)
+            else:
+                created["threshold_rules"] = scheduler.threshold_engine.get_rules(int(created["id"]))
+            return created
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         except sqlite3.IntegrityError as exc:
@@ -177,12 +253,29 @@ def create_app(
 
     @app.get("/api/definitions/export")
     def export_definitions():
-        return store.export_definitions()
+        exported = store.export_definitions()
+        rules_map = scheduler.runtime_store.get_all_threshold_rules()
+        name_to_id = {(d.get("samp_name") or d.get("name")): int(d["id"]) for d in store.list_definitions()}
+        for it in exported.get("items", []):
+            sid = name_to_id.get(it.get("name") or it.get("samp_name"))
+            if sid is not None and rules_map.get(sid):
+                it["threshold_rules"] = rules_map[sid]
+        return exported
 
     @app.post("/api/definitions/import")
     def import_definitions(payload: ImportDefinitionsIn):
         try:
-            return store.import_definitions(payload.items, payload.mode)
+            res = store.import_definitions(payload.items, payload.mode)
+            name_to_id = {(d.get("samp_name") or d.get("name")): int(d["id"]) for d in store.list_definitions()}
+            for raw in payload.items:
+                rules = raw.get("threshold_rules")
+                sid = name_to_id.get(raw.get("name") or raw.get("samp_name"))
+                if sid is not None and isinstance(rules, list):
+                    try:
+                        scheduler.threshold_engine.save_rules(sid, rules)
+                    except ValueError:
+                        pass
+            return res
         except ValueError as exc:
             raise HTTPException(400, str(exc))
 
@@ -191,11 +284,23 @@ def create_app(
         if not store.get_definition(samp_id):
             raise HTTPException(404, "采样定义不存在")
         try:
-            return store.upsert_definition(
-                payload.model_dump(),
+            data = payload.model_dump()
+            raw_rules = data.pop("threshold_rules", None)
+            if raw_rules is not None:
+                from .governance import normalize_threshold_rules
+                normalized_rules = normalize_threshold_rules(raw_rules)
+            else:
+                normalized_rules = None
+            updated = store.upsert_definition(
+                data,
                 samp_id,
                 rename_results=bool(rename_results or payload.rename_results),
             )
+            if normalized_rules is not None:
+                updated["threshold_rules"] = scheduler.threshold_engine.save_rules(samp_id, normalized_rules)
+            else:
+                updated["threshold_rules"] = scheduler.threshold_engine.get_rules(samp_id)
+            return updated
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         except sqlite3.IntegrityError as exc:
@@ -205,6 +310,7 @@ def create_app(
     def delete_definition(samp_id: int):
         if not store.delete_definition(samp_id):
             raise HTTPException(404, "采样定义不存在")
+        scheduler.runtime_store.delete_threshold_rules(samp_id)
         return {"ok": True}
 
     @app.post("/api/definitions/{samp_id}/items")
@@ -242,6 +348,8 @@ def create_app(
     @app.post("/api/definitions/batch-delete")
     def batch_delete_definitions(payload: BatchIdsIn):
         deleted = store.delete_definitions_batch(payload.ids)
+        for sid in payload.ids:
+            scheduler.runtime_store.delete_threshold_rules(int(sid))
         return {"deleted": deleted}
 
     @app.post("/api/definitions/{samp_id}/enable")
@@ -804,23 +912,184 @@ def create_app(
         return {"logs": scheduler.get_logs(limit=limit, status=status)}
 
     @app.get("/api/status")
-    def status():
+    def status(request: Request):
         value = store.status()
         snaps = scheduler.snapshot_all_definitions(value["items"])
+        rules_map = scheduler.runtime_store.get_all_threshold_rules()
         for item in value["items"]:
             item.update(snaps.get(item["id"], {}))
+            item["threshold_rule_count"] = len(rules_map.get(int(item["id"]), []))
         value["scheduler"] = scheduler.snapshot_summary()
         value["recent_logs"] = scheduler.get_logs(limit=50)
+        value["threshold_alarms_unacked"] = scheduler.runtime_store.count_unacked_threshold_alarms()
+        value["threshold_alarms_recent"] = scheduler.runtime_store.list_threshold_alarms(limit=20, only_unacked=True)
+        value["retention"] = scheduler.retention_manager.get_policy()
+        value["auth"] = auth_manager.status(_extract_token(request))
         return value
+
+    # ===================== 1. 历史数据滚动归档与保留期 API =====================
+
+    @app.get("/api/settings/retention")
+    def get_retention_policy():
+        return {
+            "policy": scheduler.retention_manager.get_policy(),
+            "recent_logs": scheduler.runtime_store.list_retention_logs(limit=20),
+        }
+
+    @app.put("/api/settings/retention")
+    def save_retention_policy(payload: RetentionPolicyIn):
+        try:
+            saved = scheduler.retention_manager.save_policy(payload.model_dump())
+            return {"ok": True, "policy": saved}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/retention/run")
+    async def run_retention(payload: RetentionRunIn = Body(default_factory=RetentionRunIn)):
+        try:
+            return await asyncio.to_thread(
+                scheduler.retention_manager.run_now,
+                dry_run=payload.dry_run,
+                trigger="manual",
+                override_policy=payload.policy,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/retention/logs")
+    def retention_logs(limit: int = Query(50, ge=1, le=200)):
+        return {"logs": scheduler.runtime_store.list_retention_logs(limit=limit)}
+
+    # ===================== 2. 阈值越限告警与 Webhook 推送 API =====================
+
+    @app.get("/api/settings/webhook")
+    def get_webhook_config():
+        return scheduler.threshold_engine.get_webhook_config()
+
+    @app.put("/api/settings/webhook")
+    def save_webhook_config(payload: WebhookConfigIn):
+        try:
+            saved = scheduler.threshold_engine.save_webhook_config(payload.model_dump())
+            return {"ok": True, "config": saved}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/settings/webhook/test")
+    async def test_webhook(payload: WebhookTestIn = Body(default_factory=WebhookTestIn)):
+        try:
+            override = payload.model_dump() if payload.url else None
+            return await asyncio.to_thread(scheduler.threshold_engine.test_webhook, override)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/alarms/thresholds")
+    def list_threshold_alarms(
+        limit: int = Query(100, ge=1, le=500),
+        only_unacked: bool = False,
+        samp_id: int | None = None,
+    ):
+        return {
+            "unacked": scheduler.runtime_store.count_unacked_threshold_alarms(),
+            "items": scheduler.runtime_store.list_threshold_alarms(
+                limit=limit,
+                only_unacked=only_unacked,
+                samp_id=samp_id,
+            ),
+        }
+
+    @app.post("/api/alarms/thresholds/{alarm_id}/ack")
+    def ack_threshold_alarm(alarm_id: int):
+        if not scheduler.runtime_store.ack_threshold_alarm(alarm_id):
+            raise HTTPException(404, "告警记录不存在")
+        return {"ok": True, "unacked": scheduler.runtime_store.count_unacked_threshold_alarms()}
+
+    @app.post("/api/alarms/thresholds/ack-all")
+    def ack_all_threshold_alarms(samp_id: int | None = None):
+        count = scheduler.runtime_store.ack_all_threshold_alarms(samp_id=samp_id)
+        return {"ok": True, "acked": count, "unacked": scheduler.runtime_store.count_unacked_threshold_alarms()}
+
+    # ===================== 3. 轻量访问控制（只读 / 管理员口令）API =====================
+
+    @app.get("/api/auth/status")
+    def auth_status(request: Request):
+        return auth_manager.status(_extract_token(request))
+
+    @app.post("/api/auth/login")
+    def auth_login(payload: AuthLoginIn, response: Response):
+        if not auth_manager.is_enabled():
+            return {"ok": True, **auth_manager.status(None)}
+        token = auth_manager.login(payload.password)
+        if not token:
+            raise HTTPException(401, "管理员口令错误")
+        response.set_cookie(
+            key=AuthManager.COOKIE_NAME,
+            value=token,
+            max_age=AuthManager.SESSION_TTL,
+            httponly=True,
+            samesite="lax",
+        )
+        return {"ok": True, "token": token, **auth_manager.status(token)}
+
+    @app.post("/api/auth/logout")
+    def auth_logout(request: Request, response: Response):
+        auth_manager.logout(_extract_token(request))
+        response.delete_cookie(AuthManager.COOKIE_NAME)
+        return {"ok": True, **auth_manager.status(None)}
+
+    @app.put("/api/auth/config")
+    def auth_config(payload: AuthConfigIn, request: Request, response: Response):
+        # 已启用口令保护时，除已登录外，若传入 current_password 也支持校验
+        if auth_manager.is_enabled() and not auth_manager.is_authenticated(_extract_token(request)):
+            if not (payload.current_password and auth_manager.verify_password(payload.current_password)):
+                raise HTTPException(401, "请先使用管理员口令登录后再修改访问控制设置")
+        try:
+            st = auth_manager.configure(
+                enabled=payload.enabled,
+                new_password=payload.new_password,
+                read_only_default=payload.read_only_default,
+            )
+            # 启用口令时为当前操作者自动签发会话，避免配置完立刻把自己锁在门外
+            if payload.enabled and payload.new_password:
+                tok = auth_manager.login(payload.new_password)
+                if tok:
+                    response.set_cookie(
+                        key=AuthManager.COOKIE_NAME,
+                        value=tok,
+                        max_age=AuthManager.SESSION_TTL,
+                        httponly=True,
+                        samesite="lax",
+                    )
+                    st = auth_manager.status(tok)
+                    return {"ok": True, "token": tok, **st}
+            return {"ok": True, **st}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
 
     @app.get("/api/health")
     def health():
         return {"status": "ok", "service": "samp", **store.summary(), "scheduler": scheduler.snapshot_summary()}
 
     @app.middleware("http")
-    async def no_cache_static(request, call_next):
+    async def auth_and_cache_middleware(request: Request, call_next):
+        path = request.url.path
+        method = request.method.upper()
+        # 启用访问控制时，拦截全部未认证的写操作（放行登录/退出与只读查询）
+        if (
+            auth_manager.is_enabled()
+            and path.startswith("/api/")
+            and method not in ("GET", "HEAD", "OPTIONS")
+            and path not in ("/api/auth/login", "/api/auth/logout")
+        ):
+            if not auth_manager.is_authenticated(_extract_token(request)):
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "detail": "当前处于只读模式，请先使用管理员口令登录",
+                        "code": "ADMIN_AUTH_REQUIRED",
+                    },
+                )
         response = await call_next(request)
-        if request.url.path.startswith("/static/"):
+        if path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache"
         return response
 
