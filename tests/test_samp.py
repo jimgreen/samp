@@ -1309,6 +1309,54 @@ def test_trigger_sampling_db_flags_and_blocking_nonblocking_api(tmp_path):
         assert by_nm["trig_ext"]["schedule_config"]["source"] == "external"
 
 
+def test_manual_page_download_html_and_pdf_and_web_links(tmp_path):
+    """验证软件说明书在线阅读、离线 HTML 下载、PDF 下载及全站 4 页入口挂载。"""
+    app = create_app(
+        definition_db=tmp_path / "samp_define.db",
+        source_db=tmp_path / "src.db",
+        result_dir=tmp_path / "out",
+        enable_scheduler=False,
+        root_dir=tmp_path,
+    )
+    with TestClient(app) as client:
+        # 1. 四大业务页面均挂载 /manual 说明书入口
+        for page in ("/dashboard", "/definitions", "/runtime", "/query"):
+            r = client.get(page)
+            assert r.status_code == 200
+            assert 'href="/manual"' in r.text
+
+        # 2. 在线阅读页 /manual 包含标题、第 1 章背景、第 14 章总结、全部 38 张内嵌截图与下载入口
+        r_online = client.get("/manual")
+        assert r_online.status_code == 200
+        assert "text/html" in r_online.headers["content-type"]
+        assert "SAMP 智能采样服务软件说明书" in r_online.text
+        assert "项目背景、设计目的与产品特征" in r_online.text
+        assert "项目总结" in r_online.text
+        assert 'href="/manual/download/html"' in r_online.text
+        assert 'href="/manual/download/pdf"' in r_online.text
+        img_count = r_online.text.count("data:image/png;base64,") + r_online.text.count("data:image/jpeg;base64,")
+        assert img_count >= 38
+
+        # 3. 离线 HTML 下载端点返回附件并注入 data-offline="1"
+        r_html = client.get("/manual/download/html")
+        assert r_html.status_code == 200
+        cd_html = r_html.headers.get("content-disposition", "")
+        assert "attachment" in cd_html and "filename*=" in cd_html
+        assert 'data-offline="1"' in r_html.text
+        dl_img_count = r_html.text.count("data:image/png;base64,") + r_html.text.count("data:image/jpeg;base64,")
+        assert dl_img_count >= 38
+
+        # 4. PDF 下载端点返回有效 %PDF- 文档附件
+        r_pdf = client.get("/manual/download/pdf")
+        assert r_pdf.status_code == 200
+        assert "application/pdf" in r_pdf.headers["content-type"]
+        cd_pdf = r_pdf.headers.get("content-disposition", "")
+        assert "attachment" in cd_pdf and "filename*=" in cd_pdf
+        assert r_pdf.content.startswith(b"%PDF-")
+        assert len(r_pdf.content) > 50_000
+
+
+
 
 
 

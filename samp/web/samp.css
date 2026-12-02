@@ -1318,6 +1318,7 @@ body {
 }
 
 .panel.panel-overflow {
+  flex-shrink: 0;
   overflow: visible;
   z-index: 15;
 }
@@ -3583,6 +3584,11 @@ body.bridge-page {
 
 [data-sidebar-mode="docked"][data-sidebar-rail="1"] .sidebar-rail-btn svg {
   transform: rotate(180deg);
+}
+
+[data-sidebar-init="1"] .portal-sidebar,
+[data-sidebar-init="1"] .portal-sidebar * {
+  transition: none !important;
 }
 
 [data-sidebar-mode="docked"][data-sidebar-rail="1"] .acc-head {

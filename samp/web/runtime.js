@@ -575,6 +575,10 @@
   bindEvents();
   setTab(state.activeTab);
   loadStatus();
+  const inspectParam = new URLSearchParams(location.search).get("inspect");
+  if (inspectParam) {
+    setTimeout(() => openInspectDb(inspectParam), 260);
+  }
   setInterval(() => {
     loadStatus();
     if (state.activeTab === "logs") loadLogs();

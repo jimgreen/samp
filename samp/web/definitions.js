@@ -2565,10 +2565,14 @@
   bindEvents();
 
   loadAll().then(() => {
-    const editParam = new URLSearchParams(location.search).get("edit");
+    const qs = new URLSearchParams(location.search);
+    const editParam = qs.get("edit");
+    const modalParam = qs.get("modal");
     if (editParam) {
       const def = state.definitions.find((d) => String(d.id) === editParam);
       if (def) openDrawer("edit", def);
+    } else if (modalParam === "table-sample") {
+      openTableSample();
     }
   });
   setInterval(loadAll, 15000);

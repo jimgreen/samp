@@ -794,7 +794,23 @@
   const urlParams = new URLSearchParams(location.search);
   const paramId = urlParams.get("id");
   const paramRange = urlParams.get("range") || "hour";
+  const paramMode = urlParams.get("mode");
+  const paramView = urlParams.get("view");
+  const paramRefLow = urlParams.get("ref_low");
+  const paramRefHigh = urlParams.get("ref_high");
   setTimeRange(["15m", "hour", "today", "day", "7d"].includes(paramRange) ? paramRange : "hour");
+  if (["shared", "normalized", "stacked"].includes(paramMode)) {
+    $("chart-modes").querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === paramMode));
+    state.chart.setMode(paramMode);
+  }
+  if (["split", "table", "chart"].includes(paramView)) {
+    setViewMode(paramView);
+  }
+  if (paramRefLow !== null || paramRefHigh !== null) {
+    if (paramRefLow !== null) $("q-ref-low").value = paramRefLow;
+    if (paramRefHigh !== null) $("q-ref-high").value = paramRefHigh;
+    state.chart.setThresholds({ low: $("q-ref-low").value, high: $("q-ref-high").value });
+  }
 
   loadDefinitions(paramId).then(() => {
     if (state.definitions.length) {

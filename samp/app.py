@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .manual import ensure_manual_pdf_bytes, render_manual_download_html, render_manual_online_html
 from .scheduler import SamplingScheduler
 from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB, ROOT_DIR, SQLITE_DIR, Store
 
@@ -851,6 +852,50 @@ def create_app(
     @app.get("/query", response_class=HTMLResponse, include_in_schema=False)
     def query_page():
         return render_page("query.html")
+
+    @app.get("/manual", response_class=HTMLResponse, include_in_schema=False)
+    def manual_page():
+        try:
+            return HTMLResponse(
+                content=render_manual_online_html(),
+                headers={"Cache-Control": "no-cache"},
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+
+    @app.get("/manual/download/html", include_in_schema=False)
+    def manual_download_html():
+        try:
+            payload = render_manual_download_html()
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+        encoded_name = quote("SAMP软件说明书.html")
+        return Response(
+            content=payload,
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"SAMP_Manual.html\"; filename*=UTF-8''{encoded_name}",
+                "Cache-Control": "no-cache",
+            },
+        )
+
+    @app.get("/manual/download/pdf", include_in_schema=False)
+    async def manual_download_pdf():
+        try:
+            payload = await asyncio.to_thread(ensure_manual_pdf_bytes)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(500, str(exc))
+        encoded_name = quote("SAMP软件说明书.pdf")
+        return Response(
+            content=payload,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"SAMP_Manual.pdf\"; filename*=UTF-8''{encoded_name}",
+                "Cache-Control": "no-cache",
+            },
+        )
 
     @app.get("/favicon.ico")
     def favicon():

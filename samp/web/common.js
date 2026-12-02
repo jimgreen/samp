@@ -510,6 +510,15 @@ function initPortalSidebar() {
       );
     }
 
+    if (href === "/manual") {
+      return (
+        `<div class="flyout-head"><span>${esc(labelText)}</span><span class="flyout-group-tag">${esc(groupTitle)}</span></div>` +
+        `<a class="flyout-link" href="/manual" target="_blank" rel="noopener"><span>${esc(t("manual.view_online"))}</span><span>↗</span></a>` +
+        `<a class="flyout-link" href="/manual/download/html" download="SAMP软件说明书.html"><span>${esc(t("manual.download_html"))}</span><span>↓</span></a>` +
+        `<a class="flyout-link" href="/manual/download/pdf" download="SAMP软件说明书.pdf"><span>${esc(t("manual.download_pdf"))}</span><span>↓</span></a>`
+      );
+    }
+
     const isActive = navItem.classList.contains("active");
     return (
       `<div class="flyout-head"><span>${esc(labelText)}</span><span class="flyout-group-tag">${esc(groupTitle)}</span></div>` +
@@ -964,7 +973,12 @@ function initPortalSidebar() {
   });
 
   onLangChange(syncRailButtonLabel);
+  document.documentElement.dataset.sidebarInit = "1";
   syncUI(true);
+  void sidebar.offsetWidth;
+  requestAnimationFrame(() => {
+    delete document.documentElement.dataset.sidebarInit;
+  });
 }
 
 let _clockTimer = null;
@@ -1095,7 +1109,21 @@ async function pollConnHealth() {
 }
 
 function initChrome({ pollGlobalAlarms = true } = {}) {
-  applyTheme(getTheme());
+  const urlQs = new URLSearchParams(location.search);
+  const paramTheme = urlQs.get("theme");
+  const paramSidebar = urlQs.get("sidebar");
+  if (paramSidebar === "docked") {
+    localStorage.setItem(SIDEBAR_MODE_KEY, "docked");
+    localStorage.setItem(SIDEBAR_HIDDEN_KEY, "0");
+    localStorage.setItem(SIDEBAR_RAIL_KEY, "0");
+  } else if (paramSidebar === "rail") {
+    localStorage.setItem(SIDEBAR_MODE_KEY, "docked");
+    localStorage.setItem(SIDEBAR_HIDDEN_KEY, "0");
+    localStorage.setItem(SIDEBAR_RAIL_KEY, "1");
+  } else if (paramSidebar === "floating") {
+    localStorage.setItem(SIDEBAR_MODE_KEY, "floating");
+  }
+  applyTheme(paramTheme && SUPPORTED_THEMES.includes(paramTheme) ? paramTheme : getTheme());
   initPortalSidebar();
   initBridgeClock();
   initFullscreenToggle();
