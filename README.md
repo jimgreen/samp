@@ -11,6 +11,32 @@
 - **历史查询 (`/query`)**：交互式 Canvas 2D 多量纲曲线图（**同轴 / 归一化 / 分轨**、滚轮缩放、拖拽平移、`Shift` 拉框放大、十字准星读数、上下限参考线与采样点阈值规则自动联动、高基数表 `Top 24 row_key` 上限保护与数值列直取）、**图+表 / 仅整表 / 仅曲线**三视图、**单时刻快照（主键 B-Tree 跳跃扫描）与对比上一时刻 Diff 高亮**、多子表与多 `row_key` 筛选、SQLite 库内聚合（`avg`/`raw`/`max`/`min`/`last`）、实时自动刷新、高清 PNG 及 **CSV / Excel 多工作表 (`.xlsx`) / Apache Parquet (`.parquet`)** 多格式离线导出。
 - **轻量访问控制与离线交付**：可选只读/管理员口令保护（`--admin-password` / `SAMP_ADMIN_PASSWORD` 或顶栏锁按钮在线配置，SQLite 持久化会话重启不断线），值班大屏免登录看图、敏感写操作自动拦检；内置 16 套主题预设（7 浅 + 9 深）与简体中文 / English / Русский 三语实时切换，零外网 CDN 依赖。
 - **内置 A4 软件说明书 (`/manual`)**：全书 14 章、内嵌 38 张真实高清截图（6 大场景 28 步逐图实战教学），支持在线阅读、离线单文件 HTML（`/manual/download/html`）与 A4 标准打印版 PDF（`/manual/download/pdf`）一键下载。
+- **标准 MCP 服务 (`/mcp` & `/api/mcp`)**：面向 AI 助手开放 **Streamable HTTP（推荐，`POST /mcp` / `POST /api/mcp`）** 与 **Stdio（`python -m samp.mcp --transport stdio`）** 双传输接入，支持标准 `initialize`、`tools/list`、`tools/call`、`resources/list`、`resources/read`、`prompts/list`、`prompts/get`；全量 28 个工具均带 `samp_` 模块前缀（支持 `--mcp-tool-prefix` 自定义），严格区分 `[只读]` / `[写操作]` / `[高危写操作]` 标注，高危删除/清理强制 `confirm=true` 二次确认，并自动衔接管理员口令权限控制。
+
+## MCP 接入示例（供 AI 客户端调用）
+
+启动 SAMP Web 后直接复用内置 Streamable HTTP 端点（也可运行 `python -m samp.mcp --print-config` 或访问 `GET /api/mcp/info` 查看实时配置）：
+
+```json
+{
+  "mcpServers": {
+    "samp": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8877/mcp"
+    }
+  }
+}
+```
+
+如需独立进程或强制只读运行：
+
+```powershell
+# 独立 Streamable HTTP（仅开放只读工具）
+python -m samp.mcp --host 127.0.0.1 --port 8878 --read-only
+
+# 本地 Stdio 管道模式
+python -m samp.mcp --transport stdio --root-dir D:\codex\workspace
+```
 
 ## 快速启动
 

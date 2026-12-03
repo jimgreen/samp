@@ -20,6 +20,7 @@ from .exporters import build_parquet_bytes, build_xlsx_workbook, export_capabili
 from .fleet import FleetAggregator
 from .governance import AuthManager
 from .manual import ensure_manual_pdf_bytes, render_manual_download_html, render_manual_online_html
+from .mcp_server import SERVER_INFO, SUPPORTED_PROTOCOL_VERSIONS, SampMcpServer
 from .scheduler import SamplingScheduler
 from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB, ROOT_DIR, SQLITE_DIR, Store
 
@@ -198,12 +199,21 @@ def create_app(
     align: bool = True,
     root_dir: str | Path | None = None,
     admin_password: str | None = None,
+    mcp_read_only: bool = False,
+    mcp_tool_prefix: str = "samp_",
 ) -> FastAPI:
-    """构建 SAMP FastAPI 应用，统一托管配置、调度、查询、存储治理与访问控制接口。"""
+    """构建 SAMP FastAPI 应用，统一托管配置、调度、查询、存储治理、访问控制与 Streamable HTTP MCP 接口。"""
     store = Store(definition_db, source_db, result_dir, root_dir=root_dir)
     scheduler = SamplingScheduler(store, workers=workers, align=align)
     auth_manager = AuthManager(scheduler.runtime_store, initial_password=admin_password)
     fleet_aggregator = FleetAggregator(store, scheduler, scheduler.runtime_store)
+    mcp_server = SampMcpServer(
+        store,
+        scheduler,
+        fleet_aggregator,
+        read_only=mcp_read_only,
+        tool_prefix=mcp_tool_prefix,
+    )
     if not enable_scheduler:
         scheduler.mark_disabled()
 
@@ -236,6 +246,7 @@ def create_app(
     app.state.scheduler = scheduler
     app.state.auth = auth_manager
     app.state.fleet = fleet_aggregator
+    app.state.mcp = mcp_server
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
     @app.get("/api/config")
@@ -1262,6 +1273,112 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(502, str(exc))
 
+    # ===================== 5. Streamable HTTP MCP 服务端点（POST /mcp 与 POST /api/mcp） =====================
+
+    async def _handle_mcp_post(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                content=mcp_server._err_resp(None, -32700, f"JSON 解析失败: {exc}"),
+            )
+
+        # 若启用了轻量访问控制，仅已认证会话允许执行 MCP 写/高危工具；只读工具与握手始终放行
+        allow_write = (not auth_manager.is_enabled()) or auth_manager.is_authenticated(_extract_token(request))
+        session_id = request.headers.get("Mcp-Session-Id", "").strip()
+        extra_headers: dict[str, str] = {"MCP-Protocol-Version": SUPPORTED_PROTOCOL_VERSIONS[0]}
+
+        if isinstance(body, list):
+            if not body:
+                return JSONResponse(
+                    status_code=400,
+                    content=mcp_server._err_resp(None, -32600, "空的 JSON-RPC 批量请求"),
+                )
+            responses: list[dict[str, Any]] = []
+            for item in body:
+                if isinstance(item, dict) and item.get("method") == "initialize" and not session_id:
+                    session_id = mcp_server.create_session()
+                res = await asyncio.to_thread(mcp_server.handle_jsonrpc, item, allow_write=allow_write)
+                if res is not None:
+                    responses.append(res)
+            if session_id:
+                extra_headers["Mcp-Session-Id"] = session_id
+            if not responses:
+                return Response(status_code=202, headers=extra_headers)
+            return JSONResponse(content=responses, headers=extra_headers)
+
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=400,
+                content=mcp_server._err_resp(None, -32600, "请求体必须是 JSON-RPC 对象或数组"),
+            )
+
+        if body.get("method") == "initialize" and not session_id:
+            session_id = mcp_server.create_session()
+        result = await asyncio.to_thread(mcp_server.handle_jsonrpc, body, allow_write=allow_write)
+        if session_id:
+            extra_headers["Mcp-Session-Id"] = session_id
+        if result is None:
+            return Response(status_code=202, headers=extra_headers)
+        return JSONResponse(content=result, headers=extra_headers)
+
+    def _mcp_info_payload(request: Request) -> dict[str, Any]:
+        base = str(request.base_url).rstrip("/")
+        return {
+            "server": SERVER_INFO,
+            "transport": "streamable-http",
+            "endpoints": {
+                "primary": f"{base}/mcp",
+                "alias": f"{base}/api/mcp",
+            },
+            "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
+            "read_only": mcp_server.read_only,
+            "tool_prefix": mcp_server.tool_prefix,
+            "auth_required_for_write": auth_manager.is_enabled(),
+            "tools": mcp_server.tool_summary(),
+            "resources_count": len(mcp_server.list_resources()),
+            "prompts_count": len(mcp_server.list_prompts()),
+            "client_config": {
+                "mcpServers": {
+                    "samp": {
+                        "type": "streamable-http",
+                        "url": f"{base}/mcp",
+                    }
+                }
+            },
+        }
+
+    @app.get("/api/mcp/info")
+    def mcp_info(request: Request):
+        return _mcp_info_payload(request)
+
+    @app.post("/mcp")
+    async def mcp_http_post(request: Request):
+        return await _handle_mcp_post(request)
+
+    @app.post("/api/mcp")
+    async def mcp_api_post(request: Request):
+        return await _handle_mcp_post(request)
+
+    @app.get("/mcp")
+    def mcp_http_get(request: Request):
+        return _mcp_info_payload(request)
+
+    @app.get("/api/mcp")
+    def mcp_api_get(request: Request):
+        return _mcp_info_payload(request)
+
+    @app.delete("/mcp")
+    def mcp_http_delete(request: Request):
+        sid = request.headers.get("Mcp-Session-Id", "").strip()
+        return {"ok": True, "closed": mcp_server.close_session(sid)}
+
+    @app.delete("/api/mcp")
+    def mcp_api_delete(request: Request):
+        sid = request.headers.get("Mcp-Session-Id", "").strip()
+        return {"ok": True, "closed": mcp_server.close_session(sid)}
+
     @app.get("/api/health")
     def health():
         return {"status": "ok", "service": "samp", **store.summary(), "scheduler": scheduler.snapshot_summary()}
@@ -1270,12 +1387,12 @@ def create_app(
     async def auth_and_cache_middleware(request: Request, call_next):
         path = request.url.path
         method = request.method.upper()
-        # 启用访问控制时，拦截全部未认证的写操作（放行登录/退出与只读查询）
+        # 启用访问控制时，拦截全部未认证的写操作（放行登录/退出、只读查询以及内部自带读写鉴权的 MCP 端点）
         if (
             auth_manager.is_enabled()
             and path.startswith("/api/")
             and method not in ("GET", "HEAD", "OPTIONS")
-            and path not in ("/api/auth/login", "/api/auth/logout")
+            and path not in ("/api/auth/login", "/api/auth/logout", "/api/mcp")
         ):
             if not auth_manager.is_authenticated(_extract_token(request)):
                 return JSONResponse(
@@ -1380,4 +1497,14 @@ def create_app(
     return app
 
 
-app = create_app()
+_default_app: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    """按需懒加载默认 ASGI app，避免 `from samp.app import create_app` 重复初始化 Store。"""
+    global _default_app
+    if name == "app":
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -339,16 +339,38 @@ class Store:
             if norm in seen or not path.is_file():
                 continue
             seen.add(norm)
+            # 若已有巨型 WAL 文件（如异常断电遗留），跳过启动期阻塞写事务，避免卡死 Web 服务启动
+            wal_path = Path(f"{path}-wal")
             try:
-                with self._db_lock(path), self._connect(path) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
+                if wal_path.is_file() and wal_path.stat().st_size > 256 * 1024 * 1024:
+                    LOGGER.warning("跳过启动期 RTDB 同步（WAL 体积过大，建议择机 VACUUM）: %s", path)
+                    continue
+            except OSError:
+                pass
+            try:
+                # 先只读检查是否已全部登记 RTDB，已登记则免开写事务
+                with self._connect_readonly(path) as ro_conn:
                     biz_tables = [
                         str(r[0])
-                        for r in conn.execute(
+                        for r in ro_conn.execute(
                             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
                         ).fetchall()
                         if str(r[0]).lower() not in REGISTRY_TABLES and _IDENT.match(str(r[0]))
                     ]
+                    if not biz_tables:
+                        continue
+                    has_reg = ro_conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rtdb_schema_tables'"
+                    ).fetchone()
+                    if has_reg:
+                        reg_names = {
+                            str(r[0]).lower()
+                            for r in ro_conn.execute("SELECT table_name FROM rtdb_schema_tables").fetchall()
+                        }
+                        if all(t.lower() in reg_names for t in biz_tables):
+                            continue
+                with self._db_lock(path), self._connect(path) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
                     for table in biz_tables:
                         columns = conn.execute(f"PRAGMA table_info({self._quote(table)})").fetchall()
                         keys = tuple(row[1] for row in sorted(columns, key=lambda row: row[5]) if row[5])

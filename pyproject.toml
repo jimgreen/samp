@@ -4,10 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "samp-web"
-version = "0.1.0"
-description = "Web sampling definition, automatic sampler and sample query service"
+version = "0.2.0"
+description = "Web sampling definition, automatic sampler, sample query and MCP service"
 requires-python = ">=3.10"
 dependencies = ["fastapi>=0.100", "uvicorn>=0.23"]
+
+[project.scripts]
+samp = "samp.__main__:main"
+samp-sampler = "samp.sampler:main"
+samp-mcp = "samp.mcp:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

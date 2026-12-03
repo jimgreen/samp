@@ -26,6 +26,8 @@ def main() -> None:
         default=os.environ.get("SAMP_ADMIN_PASSWORD", ""),
         help="可选管理员口令；设置后未登录访客默认只读，需口令登录才能修改配置或执行写操作（也可通过 SAMP_ADMIN_PASSWORD 指定）",
     )
+    parser.add_argument("--mcp-read-only", action="store_true", help="将内置 /mcp 端点锁定为只读模式（仅暴露只读工具）")
+    parser.add_argument("--mcp-tool-prefix", default="samp_", help="内置 /mcp 端点的工具名前缀（默认 samp_）")
     args = parser.parse_args()
     from .app import create_app
 
@@ -38,6 +40,8 @@ def main() -> None:
         align=not args.no_align,
         root_dir=args.root_dir,
         admin_password=args.admin_password or None,
+        mcp_read_only=bool(args.mcp_read_only),
+        mcp_tool_prefix=args.mcp_tool_prefix,
     )
     uvicorn.run(app, host=args.host, port=args.port)
 

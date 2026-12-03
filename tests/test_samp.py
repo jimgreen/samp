@@ -2082,6 +2082,250 @@ def test_fleet_multi_node_aggregation_offline_tolerance_and_remote_ack(tmp_path)
         srv.server_close()
 
 
+def test_mcp_streamable_http_protocol_tools_resources_prompts_and_safety(tmp_path):
+    """验证 Streamable HTTP MCP（POST /mcp 与 POST /api/mcp）：握手、28 工具、高危二次确认、资源、提示词与全链路业务调用。"""
+    root = tmp_path / "ws"
+    (root / "src").mkdir(parents=True)
+    src_db = root / "src" / "sub.db"
+    with sqlite3.connect(src_db) as conn:
+        conn.execute("CREATE TABLE meter (id INTEGER PRIMARY KEY, voltage REAL, status INTEGER)")
+        conn.executemany("INSERT INTO meter VALUES (?, ?, ?)", [(1, 222.0, 1), (2, 246.5, 1), (3, 0.0, 0)])
+
+    app = create_app(
+        definition_db="samp/samp_define.db",
+        source_db="src/sub.db",
+        result_dir="samp",
+        enable_scheduler=False,
+        root_dir=root,
+    )
+
+    with TestClient(app) as client:
+        # 1. GET /api/mcp/info 返回端点与安全分类清单
+        info = client.get("/api/mcp/info").json()
+        assert info["transport"] == "streamable-http"
+        assert info["endpoints"]["primary"].endswith("/mcp")
+        assert info["endpoints"]["alias"].endswith("/api/mcp")
+        assert info["tools"]["total"] >= 28
+        assert "samp_delete_definition" in info["tools"]["destructive"]
+        assert "samp_maintain_result_database" in info["tools"]["destructive"]
+
+        # 2. initialize 握手 + 下发 Mcp-Session-Id，notifications/initialized 返回 202
+        r_init = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "pytest", "version": "1.0"}},
+            },
+        )
+        assert r_init.status_code == 200
+        sid_hdr = r_init.headers.get("mcp-session-id")
+        assert sid_hdr
+        init_res = r_init.json()["result"]
+        assert init_res["protocolVersion"] == "2025-03-26"
+        assert init_res["serverInfo"]["name"] == "samp-mcp"
+
+        r_notif = client.post(
+            "/mcp",
+            headers={"Mcp-Session-Id": sid_hdr},
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        assert r_notif.status_code == 202
+
+        def rpc(method: str, params: dict[str, Any] | None = None, path: str = "/mcp", req_id: int = 2):
+            resp = client.post(
+                path,
+                headers={"Mcp-Session-Id": sid_hdr},
+                json={"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}},
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        # 3. tools/list 检查统一 samp_ 前缀与安全标注
+        tools = rpc("tools/list", path="/api/mcp")["result"]["tools"]
+        assert len(tools) >= 28
+        assert all(t["name"].startswith("samp_") for t in tools)
+        by_name = {t["name"]: t for t in tools}
+        assert by_name["samp_get_status"]["annotations"]["riskLevel"] == "read_only"
+        assert "[只读]" in by_name["samp_get_status"]["description"]
+        assert by_name["samp_upsert_definition"]["annotations"]["riskLevel"] == "write"
+        assert "[写操作]" in by_name["samp_upsert_definition"]["description"]
+        assert by_name["samp_delete_definition"]["annotations"]["destructiveHint"] is True
+        assert "[高危写操作]" in by_name["samp_delete_definition"]["description"]
+
+        # 4. 业务闭环：探索源表 -> 建点挂阈值 -> 触发采样 -> 查越限与消警 -> 查趋势与多格式导出
+        insp = rpc(
+            "tools/call",
+            {"name": "samp_inspect_source_table", "arguments": {"source_database": "src/sub.db", "source_table": "meter", "filter": "status=1"}},
+        )["result"]
+        assert insp["isError"] is False and insp["structuredContent"]["matched_rows"] == 2
+
+        created = rpc(
+            "tools/call",
+            {
+                "name": "samp_upsert_definition",
+                "arguments": {
+                    "name": "mcp_bus",
+                    "source_database": "src/sub.db",
+                    "source_table": "meter",
+                    "fields": ["voltage", "status"],
+                    "filter": "status=1",
+                    "interval_seconds": 0,
+                    "threshold_rules": [{"field": "voltage", "max_value": 235.0, "severity": "critical"}],
+                },
+            },
+        )["result"]["structuredContent"]
+        samp_id = created["id"]
+
+        trig = rpc(
+            "tools/call",
+            {"name": "samp_trigger_sample", "arguments": {"ids": [samp_id], "blocking": True, "sampled_at": 1700005000}},
+        )["result"]["structuredContent"]
+        assert trig["status"] == "done" and trig["completed"][0]["rows_written"] == 2
+
+        alarms = rpc("tools/call", {"name": "samp_list_threshold_alarms", "arguments": {"only_unacked": True}})["result"]["structuredContent"]
+        assert alarms["unacked"] == 1 and alarms["items"][0]["value"] == 246.5
+        ack_res = rpc("tools/call", {"name": "samp_ack_threshold_alarms", "arguments": {"ack_all": True}})["result"]["structuredContent"]
+        assert ack_res["unacked"] == 0
+
+        series = rpc(
+            "tools/call",
+            {"name": "samp_query_series", "arguments": {"samp_id": samp_id, "start": 1700004000, "end": 1700006000, "stats_only": True}},
+        )["result"]["structuredContent"]
+        assert len(series["series"]) == 2
+
+        exp_x = rpc(
+            "tools/call",
+            {"name": "samp_export_samples", "arguments": {"samp_id": samp_id, "format": "xlsx", "start": 1700004000, "end": 1700006000}},
+        )["result"]["structuredContent"]
+        assert exp_x["ok"] is True and (root / exp_x["relative_path"]).is_file()
+
+        exp_p = rpc(
+            "tools/call",
+            {"name": "samp_export_samples", "arguments": {"samp_id": samp_id, "format": "parquet", "start": 1700004000, "end": 1700006000}},
+        )["result"]["structuredContent"]
+        assert exp_p["ok"] is True and (root / exp_p["relative_path"]).read_bytes()[:4] == b"PAR1"
+
+        # 5. 高危操作二次确认保护：未传 confirm=true 必须拒绝；传 confirm=true 放行
+        dry_ret = rpc("tools/call", {"name": "samp_manage_retention", "arguments": {"action": "dry_run"}})["result"]
+        assert dry_ret["isError"] is False
+        blocked_ret = rpc("tools/call", {"name": "samp_manage_retention", "arguments": {"action": "run"}})["result"]
+        assert blocked_ret["isError"] is True and "confirm=true" in blocked_ret["content"][0]["text"]
+
+        blocked_del = rpc("tools/call", {"name": "samp_delete_definition", "arguments": {"samp_id": samp_id}})["result"]
+        assert blocked_del["isError"] is True and "confirm=true" in blocked_del["content"][0]["text"]
+
+        # 6. Resources 与 Prompts
+        res_list = rpc("resources/list")["result"]["resources"]
+        assert any(r["uri"] == "samp://status" for r in res_list)
+        r_def = rpc("resources/read", {"uri": f"samp://definitions/{samp_id}"})["result"]["contents"][0]
+        assert "mcp_bus" in r_def["text"]
+        prompts = rpc("prompts/list")["result"]["prompts"]
+        assert any(p["name"] == "samp_daily_inspection" for p in prompts)
+        p_get = rpc("prompts/get", {"name": "samp_diagnose_fault", "arguments": {"target": "mcp_bus"}})["result"]
+        assert "mcp_bus" in p_get["messages"][0]["content"]["text"]
+
+        # 7. 带 confirm=true 成功删除并关闭 MCP 会话
+        ok_del = rpc("tools/call", {"name": "samp_delete_definition", "arguments": {"samp_id": samp_id, "confirm": True}})["result"]
+        assert ok_del["isError"] is False and ok_del["structuredContent"]["ok"] is True
+        r_close = client.delete("/mcp", headers={"Mcp-Session-Id": sid_hdr})
+        assert r_close.status_code == 200 and r_close.json()["closed"] is True
+
+
+def test_mcp_auth_readonly_custom_prefix_and_stdio_subprocess(tmp_path):
+    """验证 MCP 管理员鉴权边界、自定义工具前缀与 Stdio 子进程只读模式。"""
+    import json
+    import subprocess
+    import sys
+
+    root = tmp_path / "ws"
+    (root / "src").mkdir(parents=True)
+    with sqlite3.connect(root / "src" / "m.db") as conn:
+        conn.execute("CREATE TABLE m (id INTEGER PRIMARY KEY, v REAL)")
+        conn.execute("INSERT INTO m VALUES (1, 10.0)")
+
+    # 1. 开启口令保护 + 自定义前缀 grid_samp_
+    app = create_app(
+        definition_db="samp/samp_define.db",
+        source_db="src/m.db",
+        result_dir="samp",
+        enable_scheduler=False,
+        root_dir=root,
+        admin_password="mcp-admin-secret",
+        mcp_tool_prefix="grid_samp_",
+    )
+    with TestClient(app) as client:
+        # 免登录可调 tools/list 和只读工具
+        r_list = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert r_list.status_code == 200
+        names = [t["name"] for t in r_list.json()["result"]["tools"]]
+        assert all(n.startswith("grid_samp_") for n in names)
+
+        r_ro = client.post(
+            "/api/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "grid_samp_get_health", "arguments": {}}},
+        )
+        assert r_ro.status_code == 200 and r_ro.json()["result"]["isError"] is False
+
+        # 未带 Token 调用写工具被拒绝 (-32001)
+        r_denied = client.post(
+            "/api/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "grid_samp_upsert_definition",
+                    "arguments": {"name": "p1", "source_database": "src/m.db", "source_table": "m", "fields": ["v"]},
+                },
+            },
+        )
+        assert r_denied.status_code == 200 and r_denied.json()["error"]["code"] == -32001
+
+        # 登录后携带 X-Admin-Token 写工具放行
+        tok = client.post("/api/auth/login", json={"password": "mcp-admin-secret"}).json()["token"]
+        r_ok = client.post(
+            "/api/mcp",
+            headers={"X-Admin-Token": tok},
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "grid_samp_upsert_definition",
+                    "arguments": {"name": "p1", "source_database": "src/m.db", "source_table": "m", "fields": ["v"]},
+                },
+            },
+        )
+        assert r_ok.status_code == 200 and r_ok.json()["result"]["isError"] is False
+
+    # 2. Stdio 子进程只读模式管道验证
+    msgs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "samp_get_health", "arguments": {}}},
+    ]
+    stdin_data = "\n".join(json.dumps(m) for m in msgs) + "\n"
+    proc = subprocess.run(
+        [sys.executable, "-m", "samp.mcp", "--transport", "stdio", "--read-only", "--root-dir", str(root)],
+        input=stdin_data,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    assert len(lines) == 3
+    assert lines[0]["result"]["serverInfo"]["name"] == "samp-mcp"
+    ro_tools = lines[1]["result"]["tools"]
+    assert len(ro_tools) >= 12
+    assert all(t["annotations"]["readOnlyHint"] is True for t in ro_tools)
+    assert lines[2]["result"]["structuredContent"]["status"] == "ok"
+
+
+
 
 
 

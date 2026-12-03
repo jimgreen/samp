@@ -1259,6 +1259,7 @@ python -m samp.sampler --root-dir D:\plant_rtdb --poll-seconds 0.5 --max-workers
               <tr><td><code>/manual/download/html</code></td><td>一键下载离线单文件 <code>SAMP软件说明书.html</code>（38 张图全在里面）</td></tr>
               <tr><td><code>/manual/download/pdf</code></td><td>一键下载 A4 排版 <code>SAMP软件说明书.pdf</code>（适合打印或邮件发人）</td></tr>
               <tr><td><code>/docs</code></td><td>Swagger 交互式接口文档，可以直接在线试调所有 REST API</td></tr>
+              <tr><td><code>/mcp</code> 或 <code>/api/mcp</code></td><td>标准 Streamable HTTP MCP 服务端点（供 AI 助手直接调用 28 个 SAMP 工具与资源，元信息见 <code>GET /api/mcp/info</code>）</td></tr>
             </tbody>
           </table>
         </div>
@@ -1604,6 +1605,8 @@ curl -X POST "http://127.0.0.1:8877/api/trigger/%E5%BC%80%E5%85%B3%E5%8F%98%E4%B
               <tr><td><code>GET / PUT /api/settings/webhook</code> · <code>POST /test</code> · <code>GET /api/alarms/thresholds</code></td><td>配置与测试 5 模板告警通知（JSON/企微/钉钉/飞书/邮件 SMTP）、筛选和确认越限告警。</td></tr>
               <tr><td><code>GET / POST / PUT / DELETE /api/fleet/nodes</code> · <code>GET /api/fleet/overview</code></td><td>管理多台边缘工控机节点、并发聚合跨站状态/越限告警并支持中心远程消警。</td></tr>
               <tr><td><code>GET /api/auth/status</code> · <code>POST /login</code> · <code>/logout</code> · <code>PUT /config</code></td><td>查询只读/管理员态、口令登录（Cookie 持久化会话）、登出与在线启停保护。</td></tr>
+              <tr><td rowspan="2">MCP 协议</td><td><code>POST /mcp</code> · <code>POST /api/mcp</code></td><td>Streamable HTTP MCP 入口，支持 <code>initialize</code> / <code>tools/list</code> / <code>tools/call</code> / <code>resources/*</code> / <code>prompts/*</code>（28 个 <code>samp_*</code> 工具，高危写操作标注清晰且强制 <code>confirm=true</code>）。</td></tr>
+              <tr><td><code>GET /api/mcp/info</code> · <code>DELETE /mcp</code></td><td>查看 MCP 接入配置与按安全级别分类的工具清单；注销 MCP 会话。</td></tr>
               <tr><td rowspan="2">软件说明书</td><td><code>GET /manual</code></td><td>在线打开本图文说明书。</td></tr>
               <tr><td><code>GET /manual/download/html</code> · <code>/pdf</code></td><td>下载离线 HTML 或 A4 PDF 附件。</td></tr>
             </tbody>
