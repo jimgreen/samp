@@ -981,7 +981,10 @@
         <li><a class="toc-sub" href="#lab-4">示例 4：定点巡检与标志/接口触发（5 步）</a></li>
         <li><a class="toc-sub" href="#lab-5">示例 5：分轨+参考线+对比上一时刻（5 步）</a></li>
         <li><a class="toc-sub" href="#lab-6">示例 6：拆进程运维与清理孤儿库（5 步）</a></li>
-        <li><a href="#ch-11"><span class="toc-num">11</span>REST API 清单与调用代码</a></li>
+        <li><a href="#ch-11"><span class="toc-num">11</span>REST API、MCP 服务与自动化测试</a></li>
+        <li><a class="toc-sub" href="#sec-11-1">11.1 Python 调用代码</a></li>
+        <li><a class="toc-sub" href="#sec-11-2">11.2 MCP 服务模块与 AI 接入</a></li>
+        <li><a class="toc-sub" href="#sec-11-3">11.3 自动化单元测试（38 项）</a></li>
         <li><a href="#ch-12"><span class="toc-num">12</span>常见问题排查与调优经验</a></li>
         <li><a href="#ch-13"><span class="toc-num">13</span>附录：快捷键与直达链接参数</a></li>
         <li><a href="#ch-14"><span class="toc-num">14</span>项目总结</a></li>
@@ -1004,7 +1007,7 @@
           <h1>SAMP 智能采样服务<br>软件说明书</h1>
           <p class="cover-sub">SQLite RTDB Sampling Service — User &amp; Operations Manual (v0.2.0)</p>
           <p class="cover-lead">
-            本手册面向现场实施、运行值班及二次开发工程师，按日常真实工作顺序详细说明 SAMP 的项目背景、安装部署、四个 Web 业务工作台逐项控件操作、6 套带逐步实拍截图的实操教学、REST API 接口清单及常见问题排查。版面按标准 A4 纸张（左侧预留 18mm 装订边距）排版，内嵌全部 38 张高清界面截图，支持在线阅读、离线单文件 HTML 打开以及直接打印装订成册。
+            本手册面向现场实施、运行值班及二次开发工程师，按日常真实工作顺序详细说明 SAMP 的项目背景、安装部署、各 Web 业务工作台逐项控件操作、6 套带逐步实拍截图的实操教学、REST API 接口清单、标准 MCP 服务接入、38 项自动化测试体系及常见问题排查。版面按标准 A4 纸张（左侧预留 18mm 装订边距）排版，内嵌全部 38 张高清界面截图，支持在线阅读、离线单文件 HTML 打开以及直接打印装订成册。
           </p>
 
           <table class="cover-meta-table">
@@ -1051,7 +1054,9 @@
           <li class="print-toc-item sub"><a href="#lab-4">示例 4：「按日定点巡检」与「标志位 / 接口触发采样」</a><span class="print-toc-dots"></span><span class="print-toc-meta">图 4-1 ～ 4-5</span></li>
           <li class="print-toc-item sub"><a href="#lab-5">示例 5：用「分轨 + 参考线 + 对比上一时刻」排查电压跌落</a><span class="print-toc-dots"></span><span class="print-toc-meta">图 5-1 ～ 5-5</span></li>
           <li class="print-toc-item sub"><a href="#lab-6">示例 6：拆进程部署、异常排查与清理孤儿库标准做法</a><span class="print-toc-dots"></span><span class="print-toc-meta">图 6-1 ～ 6-5</span></li>
-          <li class="print-toc-item"><a href="#ch-11">第 11 章　REST API 清单与 Python 调用示例</a><span class="print-toc-dots"></span><span class="print-toc-meta">CH 11</span></li>
+          <li class="print-toc-item"><a href="#ch-11">第 11 章　REST API、MCP 服务与自动化测试</a><span class="print-toc-dots"></span><span class="print-toc-meta">CH 11</span></li>
+          <li class="print-toc-item sub"><a href="#sec-11-2">11.2 MCP 服务模块与 AI 客户端接入（29 工具 / 7 资源 / 4 提示词）</a><span class="print-toc-dots"></span><span class="print-toc-meta">MCP</span></li>
+          <li class="print-toc-item sub"><a href="#sec-11-3">11.3 自动化单元测试体系（tests/test_samp.py · 38 项 pytest）</a><span class="print-toc-dots"></span><span class="print-toc-meta">PYTEST</span></li>
           <li class="print-toc-item"><a href="#ch-12">第 12 章　常见问题排查与现场调优经验</a><span class="print-toc-dots"></span><span class="print-toc-meta">CH 12</span></li>
           <li class="print-toc-item"><a href="#ch-13">第 13 章　附录：快捷键与直达链接参数</a><span class="print-toc-dots"></span><span class="print-toc-meta">CH 13</span></li>
           <li class="print-toc-item"><a href="#ch-14">第 14 章　项目总结</a><span class="print-toc-dots"></span><span class="print-toc-meta">CH 14</span></li>
@@ -1573,9 +1578,9 @@ curl -X POST "http://127.0.0.1:8877/api/trigger/%E5%BC%80%E5%85%B3%E5%8F%98%E4%B
       <section class="chapter" id="ch-11">
         <div class="chapter-head">
           <span class="chapter-tag">CHAPTER 11</span>
-          <h2>REST API 清单与 Python 调用示例</h2>
+          <h2>REST API、MCP 服务与自动化测试</h2>
         </div>
-        <p>网页上能干的活全都有对应的标准 JSON 接口，下面这张表直接按源码路由核对过，开发联调时照着调就行（完整字段说明见 <code>/docs</code>）：</p>
+        <p>网页上能干的活全都有对应的标准 JSON 接口和 AI 可直接调用的 MCP 工具，下面先给出按源码核对过的 REST 路由清单（完整字段说明见 <code>/docs</code>），再分别介绍 <strong>MCP 服务接入</strong>与 <strong>38 项自动化测试体系</strong>：</p>
 
         <div class="tbl-wrap">
           <table>
@@ -1605,7 +1610,7 @@ curl -X POST "http://127.0.0.1:8877/api/trigger/%E5%BC%80%E5%85%B3%E5%8F%98%E4%B
               <tr><td><code>GET / PUT /api/settings/webhook</code> · <code>POST /test</code> · <code>GET /api/alarms/thresholds</code></td><td>配置与测试 5 模板告警通知（JSON/企微/钉钉/飞书/邮件 SMTP）、筛选和确认越限告警。</td></tr>
               <tr><td><code>GET / POST / PUT / DELETE /api/fleet/nodes</code> · <code>GET /api/fleet/overview</code></td><td>管理多台边缘工控机节点、并发聚合跨站状态/越限告警并支持中心远程消警。</td></tr>
               <tr><td><code>GET /api/auth/status</code> · <code>POST /login</code> · <code>/logout</code> · <code>PUT /config</code></td><td>查询只读/管理员态、口令登录（Cookie 持久化会话）、登出与在线启停保护。</td></tr>
-              <tr><td rowspan="2">MCP 协议</td><td><code>POST /mcp</code> · <code>POST /api/mcp</code></td><td>Streamable HTTP MCP 入口，支持 <code>initialize</code> / <code>tools/list</code> / <code>tools/call</code> / <code>resources/*</code> / <code>prompts/*</code>（28 个 <code>samp_*</code> 工具，高危写操作标注清晰且强制 <code>confirm=true</code>）。</td></tr>
+              <tr><td rowspan="2">MCP 协议</td><td><code>POST /mcp</code> · <code>POST /api/mcp</code></td><td>Streamable HTTP MCP 入口，支持 <code>initialize</code> / <code>tools/list</code> / <code>tools/call</code> / <code>resources/*</code> / <code>prompts/*</code>（29 个 <code>samp_*</code> 工具：18 只读 / 8 写操作 / 3 高危写操作强制 <code>confirm=true</code>）。</td></tr>
               <tr><td><code>GET /api/mcp/info</code> · <code>DELETE /mcp</code></td><td>查看 MCP 接入配置与按安全级别分类的工具清单；注销 MCP 会话。</td></tr>
               <tr><td rowspan="2">软件说明书</td><td><code>GET /manual</code></td><td>在线打开本图文说明书。</td></tr>
               <tr><td><code>GET /manual/download/html</code> · <code>/pdf</code></td><td>下载离线 HTML 或 A4 PDF 附件。</td></tr>
@@ -1613,7 +1618,7 @@ curl -X POST "http://127.0.0.1:8877/api/trigger/%E5%BC%80%E5%85%B3%E5%8F%98%E4%B
           </table>
         </div>
 
-        <h3>11.1 Python 调用代码（只用标准库，复制就能跑）</h3>
+        <h3 id="sec-11-1">11.1 Python 调用代码（只用标准库，复制就能跑）</h3>
         <pre><code>import json, time, urllib.parse, urllib.request
 
 BASE = "http://127.0.0.1:8877"
@@ -1637,6 +1642,170 @@ qs = urllib.parse.urlencode({"start": now - 3600, "end": now, "order": "desc", "
 with urllib.request.urlopen(f"{BASE}/api/query/{res['definition_id']}?{qs}", timeout=15) as resp:
     data = json.loads(resp.read().decode("utf-8"))
 print("总行数:", data["total_rows"], "涉及数据表:", data["tables"])</code></pre>
+
+        <h3 id="sec-11-2">11.2 MCP 服务模块与 AI 客户端接入（samp/mcp_server.py &amp; samp/mcp.py）</h3>
+        <p>
+          为了方便运维值班助手、Cursor / Claude Desktop / Windsurf / Antigravity 等 AI 客户端直接读写监控态、排查故障和导出报表，SAMP 内置了<strong>零外部 SDK 依赖</strong>的标准 MCP（Model Context Protocol）服务端模块，兼容协议版本 <code>2025-03-26</code> 与 <code>2024-11-05</code>，直接复用现有 <code>SampStore</code>、<code>SamplingEngine</code> 与告警/归档/汇聚内核，不用再单独起一层胶水脚本。
+        </p>
+
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>源码模块 / 入口</th><th>职责与适用场景</th></tr></thead>
+            <tbody>
+              <tr>
+                <td><code>samp/mcp_server.py</code></td>
+                <td>标准 MCP JSON-RPC 2.0 协议核心（<code>SampMcpServer</code>）：封装 <code>initialize</code>、<code>ping</code>、<code>tools/list</code>、<code>tools/call</code>、<code>resources/list</code>、<code>resources/templates/list</code>、<code>resources/read</code>、<code>prompts/list</code>、<code>prompts/get</code>；统一按模块自动追加 <code>samp_</code> 前缀（可配）、分级权限校验与高危二次确认拦截。</td>
+              </tr>
+              <tr>
+                <td><code>samp/app.py</code> 内嵌挂载<br><code>POST /mcp</code> · <code>POST /api/mcp</code></td>
+                <td><strong>推荐接入方式（Streamable HTTP）</strong>：随主 Web 服务一同启动，支持 JSON 直出与 <code>text/event-stream</code>（SSE）响应、<code>Mcp-Session-Id</code> 会话头、<code>DELETE /mcp</code> 注销会话，以及 <code>GET /api/mcp/info</code> 一键查看当前接入配置与工具分类清单。</td>
+              </tr>
+              <tr>
+                <td><code>samp/mcp.py</code>（<code>python -m samp.mcp</code> / <code>samp-mcp</code>）</td>
+                <td>独立进程与本地管道入口：支持 <code>--transport http</code>（独立端口跑 MCP）、<code>--transport stdio</code>（标准输入输出管道模式）、<code>--read-only</code>（强制锁死仅开放只读工具）、<code>--mcp-tool-prefix</code>（自定义前缀）以及 <code>--print-config</code>（打印可直接复制的客户端 JSON）。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p><strong>（1）AI 客户端 Streamable HTTP 接入配置（直接复用运行中的 SAMP Web）：</strong></p>
+        <pre><code>{
+  "mcpServers": {
+    "samp": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8877/mcp"
+    }
+  }
+}</code></pre>
+        <p>如果现场启用了管理员口令保护，给 AI 客户端补上 <code>headers: {"X-Admin-Token": "&lt;管理口令&gt;"}</code> 即可放行写操作；不传口令时 AI 仍可安全调用全部 18 个只读工具与资源。如需独立进程只读托管或本地 Stdio 管道启动，直接运行：</p>
+        <pre><code># 独立 Streamable HTTP 进程，仅开放只读工具（适合值班巡检 AI，零误操作风险）
+python -m samp.mcp --host 127.0.0.1 --port 8878 --read-only
+
+# 本地 Stdio 管道模式，并自定义工具前缀
+python -m samp.mcp --transport stdio --root-dir D:\codex\workspace --mcp-tool-prefix scada_</code></pre>
+
+        <p><strong>（2）全量 29 个 <code>samp_*</code> 工具安全分级清单：</strong>每个工具均带标准 MCP <code>annotations</code>（<code>readOnlyHint</code> / <code>destructiveHint</code> / <code>idempotentHint</code>）与中文安全标签前缀，让 AI 在调用前就能看清风险边界。</p>
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>安全级别</th><th>数量与保护机制</th><th>工具名清单（默认 <code>samp_</code> 前缀）</th></tr></thead>
+            <tbody>
+              <tr>
+                <td><strong>[只读]</strong><br><code>readOnlyHint: true</code></td>
+                <td><strong>18 个</strong><br>无副作用；未登录或 <code>--read-only</code> 模式下均可自由调用。</td>
+                <td>
+                  <strong>运行与源库（6）：</strong><code>samp_get_health</code>、<code>samp_get_status</code>、<code>samp_get_runtime_logs</code>、<code>samp_list_source_databases</code>、<code>samp_list_source_tables</code>、<code>samp_inspect_source_table</code><br>
+                  <strong>定义与作业（3）：</strong><code>samp_list_definitions</code>、<code>samp_export_definitions</code>、<code>samp_get_trigger_job</code><br>
+                  <strong>历史查询与导出能力（4）：</strong><code>samp_query_samples</code>、<code>samp_query_series</code>、<code>samp_query_times_and_keys</code>、<code>samp_list_export_formats</code><br>
+                  <strong>存储、治理与汇聚（5）：</strong><code>samp_list_result_databases</code>、<code>samp_inspect_result_database</code>、<code>samp_get_retention_status</code>、<code>samp_list_threshold_alarms</code>、<code>samp_fleet_overview</code>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>[写操作]</strong><br><code>readOnlyHint: false</code></td>
+                <td><strong>8 个</strong><br>受 <code>--read-only</code> 与管理员口令双重保护；修改配置、触发采集或发送通知。</td>
+                <td>
+                  <code>samp_upsert_definition</code>（新建/更新采样点及采集项/阈值）、<code>samp_toggle_definition</code>（批量启停）、<code>samp_batch_table_sample</code>（整表批量建点）、<code>samp_trigger_sample</code>（按 ID/名称/全部立即采样或异步触发）、<code>samp_export_samples</code>（落盘导出 CSV/Excel/Parquet）、<code>samp_ack_threshold_alarms</code>（确认越限告警）、<code>samp_manage_alert_channel</code>（更新/测试 5 模板告警通道）、<code>samp_fleet_manage_node</code>（增删测通边缘节点与远程消警）
+                </td>
+              </tr>
+              <tr>
+                <td><strong>[高危写操作]</strong><br><code>destructiveHint: true</code></td>
+                <td><strong>3 个</strong><br>强制传 <code>confirm=true</code> 才放行，漏传立即拒绝并返回提示；严防 AI 误删生产数据。</td>
+                <td>
+                  <code>samp_delete_definition</code>（删除采样点定义，可选联动删除历史库）、<code>samp_manage_retention</code>（修改保留期策略或立即执行冷备/清理，支持 <code>dry_run=true</code> 先试跑）、<code>samp_maintain_result_database</code>（对结果库执行 <code>VACUUM</code> 压缩或物理删除文件）
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p><strong>（3）7 类内置资源（Resources）与 4 个值班运维提示词（Prompts）：</strong></p>
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>类型</th><th>名称 / URI</th><th>返回内容与典型用法</th></tr></thead>
+            <tbody>
+              <tr>
+                <td rowspan="7">Resources<br>只读上下文</td>
+                <td><code>samp://status</code></td>
+                <td>JSON：当前调度器运行态、各采样点状态统计与近期异常汇总。</td>
+              </tr>
+              <tr><td><code>samp://definitions</code></td><td>JSON：全部采样点定义、子采集项、过滤条件与越限阈值规则。</td></tr>
+              <tr><td><code>samp://alarms/unacked</code></td><td>JSON：当前尚未确认消警的阈值越限事件列表。</td></tr>
+              <tr><td><code>samp://storage/databases</code></td><td>JSON：全部结果库体积、行数、起止时间、RTDB 状态与孤儿标记。</td></tr>
+              <tr><td><code>samp://fleet/overview</code></td><td>JSON：本机与已注册多台边缘工控机的在线延迟与跨站告警快照。</td></tr>
+              <tr><td><code>samp://manual/summary</code></td><td>Markdown：给 AI 快速建立领域认知的 SAMP 概念模型与工具调用指南。</td></tr>
+              <tr><td><code>samp://definitions/{samp_id}</code></td><td>动态 URI 模板：按采样点 ID 读取单个采样点的完整配置与阈值规则。</td></tr>
+              <tr>
+                <td rowspan="4">Prompts<br>标准作业流</td>
+                <td><code>samp_daily_inspection</code></td>
+                <td>每日值班巡检报告模板（串联本机与多站健康、失败点、未消警越限与磁盘占用）。</td>
+              </tr>
+              <tr><td><code>samp_diagnose_fault</code></td><td>指定采样点故障/越限根因排查（参数 <code>target</code>：采样点名或 ID）。</td></tr>
+              <tr><td><code>samp_setup_sampling_point</code></td><td>向导式探索源库并安全创建新采样点与阈值规则（可选参数 <code>source_hint</code>）。</td></tr>
+              <tr><td><code>samp_analyze_trend</code></td><td>历史曲线波动、极值与越限复盘，按需导出报表（参数 <code>samp_id</code>、<code>hours</code>）。</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout warn">
+          <strong>AI 接入安全建议：</strong>给日常值班问答机器人接 SAMP 时，建议直接连只读 MCP（<code>python -m samp.mcp --read-only</code>），或者给主 Web 开启管理员口令而不把口令发给只读机器人。需要让 AI 辅助建点、消警或清理归档时，再授予管理员口令，并依赖高危工具的 <code>confirm=true</code> 二次确认护栏把关。
+        </div>
+
+        <h3 id="sec-11-3">11.3 自动化单元测试体系（tests/test_samp.py · 38 项 pytest）</h3>
+        <p>
+          SAMP 的全部核心能力都配有自动化端到端回归测试，集中在 <code>tests/test_samp.py</code>（共 <strong>38 项</strong> <code>pytest</code> 用例）。每次迭代改完代码、发布前或在现场工控机做完环境部署，只要跑一遍全量测试，几十秒内就能确认数据库布局、调度器、接口契约、导出、告警、多节点汇聚和 MCP 协议没有回归破坏。
+        </p>
+
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>测试分组</th><th>用例数</th><th>关键覆盖内容（对应 <code>tests/test_samp.py</code> 用例）</th></tr></thead>
+            <tbody>
+              <tr>
+                <td>存储布局、RTDB 兼容与结构演化</td>
+                <td>9 项</td>
+                <td>按年分库与自定义目录/模板/单库迁移、旧版定义与结果库原地登记、源表加列自动 <code>ALTER TABLE</code> 且不破坏往年库、写失败自动回滚、联合主键保真与过滤语法（<code>in</code> / <code>like</code> / <code>is not null</code>）、<code>--root-dir</code> 相对路径迁移、多级目录扫描缓存、WAL 批处理与在线透视/<code>VACUUM</code>。</td>
+              </tr>
+              <tr>
+                <td>单点多采集项与整表采样</td>
+                <td>3 项</td>
+                <td>一库多表 CRUD 与跨表查询、整表批量建点、全表 <code>*</code> 通配符随源表加列自动演进、以及单时刻快照查询与对比。</td>
+              </tr>
+              <tr>
+                <td>调度引擎与多方式触发</td>
+                <td>4 项</td>
+                <td>跨进程 <code>samp_runtime.db</code> 独立状态库与调度租约防双开、按日/按周秒级精度定点调度、内置/外部数据库标志位触发并自动复位、同步（<code>blocking=true</code>）与异步 REST API 触发及作业追踪。</td>
+              </tr>
+              <tr>
+                <td>历史查询、趋势曲线与多格式导出</td>
+                <td>8 项</td>
+                <td>跨年无缝查询与分页不卡死、未知字段拦截、按时间倒序与 <code>row_key</code> 候选集、SQLite 库内 <code>last/avg/max/min</code> 聚合与原始点上限保护、流式 CSV 导出、多工作表 Excel（<code>.xlsx</code>）导出以及 Apache Parquet（<code>.parquet</code>）列式导出。</td>
+              </tr>
+              <tr>
+                <td>Web 页面与核心接口契约</td>
+                <td>5 项</td>
+                <td>四页路由分离、定义/采样/查询端到端 Web API 链路、批量启用/删除与改名迁移、JSON 导入导出、批量采样全部启用点、分页元数据与大屏契约校验。</td>
+              </tr>
+              <tr>
+                <td>生产治理、多节点汇聚与权限</td>
+                <td>6 项</td>
+                <td>滚动归档冷备与按天数/容量清理（含归档目录防重叠护栏）、阈值越限判定/冷却去重/确认消警与 Webhook 推送、企微/钉钉加签/飞书卡片/SMTP 邮件 5 套告警模板、只读与管理员口令及 SQLite 持久化会话、多节点 <code>/fleet</code> 并发汇聚/离线容错/远程消警。</td>
+              </tr>
+              <tr>
+                <td>在线说明书与 MCP 协议全链路</td>
+                <td>3 项</td>
+                <td><code>test_manual_page_download_html_and_pdf_and_web_links</code>（验证 <code>/manual</code> 在线页、HTML 与 A4 PDF 附件下载及页面链接）；<br><code>test_mcp_streamable_http_protocol_tools_resources_prompts_and_safety</code>（验证 <code>POST /mcp</code> &amp; <code>/api/mcp</code> 握手、29 个工具安全分级、只读/写/触发/查询全流程、3 个高危工具无 <code>confirm=true</code> 拦截与放行、6 个静态资源 + 动态模板 + 4 个 Prompt、<code>DELETE /mcp</code> 注销会话）；<br><code>test_mcp_auth_readonly_custom_prefix_and_stdio_subprocess</code>（验证开启管理员口令后无 Token 仅放行只读、带 <code>X-Admin-Token</code> 放行写操作、<code>--read-only</code> 锁只读、自定义工具前缀及真实 <code>python -m samp.mcp --transport stdio</code> 子进程 JSON-RPC 往返通信）。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p><strong>常用测试执行命令：</strong></p>
+        <pre><code># 1. 运行全部 38 项端到端回归测试（推荐每次改动后执行）
+python -m pytest -q
+
+# 2. 仅验证 MCP 服务（Streamable HTTP + 鉴权 + 只读 + 自定义前缀 + Stdio 子进程）
+python -m pytest -q tests/test_samp.py -k mcp
+
+# 3. 仅验证治理、多节点汇聚、多格式导出与说明书下载
+python -m pytest -q tests/test_samp.py -k "retention or alarm or fleet or export or manual"</code></pre>
       </section>
 
       <!-- 第 12 章 -->
@@ -1752,6 +1921,7 @@ print("总行数:", data["total_rows"], "涉及数据表:", data["tables"])</cod
           <li><strong>看图查数与运维够顺手</strong>：跨年拼库查询、同轴/归一化/分轨切换、上下限参考线、时刻快照对比上一刻、流式 CSV 与高清 PNG 导出，再加上在线结果库透视、VACUUM 压缩、孤儿库清理和全局异常亮灯，日常排障基本不用离开浏览器。</li>
           <li><strong>生产治理与安全闭环已齐备</strong>：滚动归档与保留期策略（支持在线热冷备、按天数/容量自动清理、试跑与审计记录）、采样落盘即时阈值越限告警与 HMAC 签名 Webhook 回调、以及可选只读/管理员口令开关（SQLite 持久化会话）均已前后端打通落地，值班公共大屏免登录放手看，敏感写操作自动拦检。</li>
           <li><strong>多节点汇聚、多格式导出与模板化通知全面打通</strong>：新增 <code>/fleet</code> 多节点边缘汇聚中心，并发聚合多台工控机状态、延迟与跨站越限告警并支持远程一键消警；查询页支持 CSV / Excel 多工作表（<code>.xlsx</code>）/ Apache Parquet（<code>.parquet</code>）离线零依赖导出；通知通道在通用 JSON 基础上内置企业微信、钉钉（自动加签）、飞书交互卡片（自动加签）与 SMTP 邮件模板。</li>
+          <li><strong>AI 原生 MCP 服务与 38 项全量回归测试落地</strong>：内置 <code>samp/mcp_server.py</code> 与 <code>samp/mcp.py</code>，同时开放 Streamable HTTP（<code>POST /mcp</code> &amp; <code>/api/mcp</code>）与 Stdio 双传输，将 29 个 <code>samp_*</code> 工具按只读（18）/ 写操作（8）/ 高危写操作（3，强制 <code>confirm=true</code>）清晰分层，并配套 7 类资源、4 个值班 Prompt 及 <code>tests/test_samp.py</code> 共 38 项端到端 <code>pytest</code> 回归验证。</li>
           <li><strong>离线交付体验完整</strong>：前后端零外网依赖，配套本图文说明书已直接挂在网站顶栏和侧栏里，随时可以下载单文件 HTML 或 A4 PDF 发给业主和运维交接。</li>
         </ul>
 
