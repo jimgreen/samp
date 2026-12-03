@@ -1,6 +1,9 @@
+from __future__ import annotations
+
 import sqlite3
 import calendar
 from contextlib import closing
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient

@@ -40,12 +40,19 @@ python -m samp.mcp --transport stdio --root-dir D:\codex\workspace
 
 ## 快速启动
 
+推荐运行环境：**Python 3.11**（已内置 `.python-version` 与 `requirements.txt`）：
+
 ```powershell
+# 0. 创建 Python 3.11 虚拟环境并安装依赖（首次）
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e . --no-deps
+
 # 1. 启动 Web 控制台 + 内置自动采样调度（默认监听 127.0.0.1:8877）
-python -m samp --host 127.0.0.1 --port 8877
+.\.venv\Scripts\python.exe -m samp --host 127.0.0.1 --port 8877
 
 # 2. 按需指定工作根目录、并发线程或启用轻量管理员口令（值班大屏默认只读）
-python -m samp --root-dir D:\codex\workspace --db samp/samp_define.db --source-db source.db --result-dir samp --workers 4 --admin-password your-secret
+.\.venv\Scripts\python.exe -m samp --root-dir D:\codex\workspace --db samp/samp_define.db --source-db source.db --result-dir samp --workers 4 --admin-password your-secret
 ```
 
 浏览器打开 <http://127.0.0.1:8877/dashboard>（或 `/definitions`、`/runtime`、`/query`、`/manual`、`/docs`）。
