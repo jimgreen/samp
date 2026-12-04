@@ -2341,3 +2341,307 @@ def test_mcp_auth_readonly_custom_prefix_and_stdio_subprocess(tmp_path):
 
 
 
+
+
+def _parse_sse_events(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
+    """解析 SSE 文本流为 (event_name, json_payload) 列表。"""
+    import json
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    for block in raw_text.replace("\r\n", "\n").split("\n\n"):
+        block = block.strip()
+        if not block:
+            continue
+        ev_name = "message"
+        data_lines: list[str] = []
+        for line in block.split("\n"):
+            if line.startswith("event:"):
+                ev_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        if data_lines:
+            events.append((ev_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_ai_harness_config_offline_tools_and_human_approval(tmp_path, monkeypatch):
+    """验证 AI 助手脱敏配置持久化、5 页面挂载、离线 Harness 真工具闭环与高危二次审批流。"""
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("SAMP_AI_API_KEY", raising=False)
+
+    root = tmp_path / "ws_ai"
+    (root / "src").mkdir(parents=True)
+    src_db = root / "src" / "sub.db"
+    with sqlite3.connect(src_db) as conn:
+        conn.execute("CREATE TABLE meter (id INTEGER PRIMARY KEY, voltage REAL, current REAL)")
+        conn.executemany("INSERT INTO meter VALUES (?, ?, ?)", [(1, 221.5, 4.2), (2, 224.0, 5.1)])
+
+    app = create_app(
+        definition_db="samp/samp_define.db",
+        source_db="src/sub.db",
+        result_dir="samp",
+        enable_scheduler=False,
+        root_dir=root,
+    )
+
+    with TestClient(app) as client:
+        # 1. 全站 5 页均已挂入 ai_assistant.js
+        for route in ("/dashboard", "/definitions", "/runtime", "/query", "/fleet"):
+            html = client.get(route).text
+            assert "/static/ai_assistant.js" in html
+
+        # 2. 新建一个采样点用于实测
+        created = client.post(
+            "/api/definitions",
+            json={
+                "name": "AI测试电表",
+                "source_database": "src/sub.db",
+                "source_table": "meter",
+                "fields": ["voltage", "current"],
+                "interval_seconds": 60,
+            },
+        )
+        assert created.status_code == 200
+        samp_id = created.json()["id"]
+
+        # 3. 初始状态为离线 Harness，配置保存脱敏不回传明文 Key
+        st0 = client.get("/api/ai/status").json()
+        assert st0["mode"] == "offline_harness"
+        assert st0["tool_count"] == 29
+
+        saved = client.put(
+            "/api/ai/config",
+            json={"provider": "deepseek", "model": "deepseek-chat", "api_key": "sk-secret1234567890abcd"},
+        )
+        assert saved.status_code == 200
+        body = saved.json()
+        assert body["has_api_key"] is True
+        assert "sk-secret1234567890abcd" not in str(body)
+        assert body["api_key_masked"] == "sk-s****abcd"
+
+        # 切回 offline 模式测试离线 Harness 真实工具闭环
+        client.put("/api/ai/config", json={"provider": "offline", "clear_api_key": True})
+        assert client.get("/api/ai/config").json()["has_api_key"] is False
+
+        # 4. 离线 Harness：触发采样 -> 巡检 -> 趋势分析
+        r_trig = client.post(
+            "/api/ai/chat/stream",
+            json={"prompt": f"立即触发采样 #{samp_id}", "session_id": "s_test_1", "context": {"page": "query", "samp_id": samp_id}},
+        )
+        assert r_trig.status_code == 200
+        evs = _parse_sse_events(r_trig.text)
+        ev_names = [e[0] for e in evs]
+        assert "tool_start" in ev_names and "tool_result" in ev_names and "done" in ev_names
+        done_pl = [e[1] for e in evs if e[0] == "done"][-1]
+        assert done_pl["mutated"] is True
+        assert any(tr["tool"] == "samp_trigger_sample" and tr["status"] == "ok" for tr in done_pl["tool_trace"])
+
+        r_trend = client.post(
+            "/api/ai/chat/stream",
+            json={"prompt": "分析当前点趋势", "session_id": "s_test_1", "context": {"page": "query", "samp_id": samp_id}},
+        )
+        evs_t = _parse_sse_events(r_trend.text)
+        done_t = [e[1] for e in evs_t if e[0] == "done"][-1]
+        assert any(tr["tool"] == "samp_query_series" and tr["status"] == "ok" for tr in done_t["tool_trace"])
+        assert any(a["type"] == "navigate" and f"/query?id={samp_id}" in a["url"] for a in done_t["actions"])
+
+        # 5. 高危操作 Human-in-the-Loop：先取消（不删），再确认（真删）
+        r_del1 = client.post(
+            "/api/ai/chat/stream",
+            json={"prompt": f"删除采样点 #{samp_id}", "session_id": "s_test_1", "context": {"page": "definitions"}},
+        )
+        evs_d1 = _parse_sse_events(r_del1.text)
+        aprs = [e[1] for e in evs_d1 if e[0] == "approval_required"]
+        assert len(aprs) == 1
+        apr1_id = aprs[0]["approval_id"]
+        # 尚未审批，采样点必须依然存在
+        assert len(client.get("/api/definitions").json()) == 1
+
+        rej = client.post(f"/api/ai/approval/{apr1_id}", json={"approved": False, "session_id": "s_test_1"}).json()
+        assert rej["ok"] is True and rej["approved"] is False
+        assert len(client.get("/api/definitions").json()) == 1
+
+        r_del2 = client.post(
+            "/api/ai/chat/stream",
+            json={"prompt": f"删除采样点 #{samp_id}", "session_id": "s_test_1", "context": {"page": "definitions"}},
+        )
+        apr2_id = [e[1] for e in _parse_sse_events(r_del2.text) if e[0] == "approval_required"][0]["approval_id"]
+        ok_res = client.post(f"/api/ai/approval/{apr2_id}", json={"approved": True, "session_id": "s_test_1"}).json()
+        assert ok_res["ok"] is True and ok_res["approved"] is True and ok_res["mutated"] is True
+        assert len(client.get("/api/definitions").json()) == 0
+
+
+def test_ai_harness_deepseek_streaming_react_reasoning_and_auth(tmp_path):
+    """验证 DeepSeek 真流式 ReAct 多轮工具调用、R1 思维链、模型绕过 confirm 防护及只读口令权限联动。"""
+    import http.server
+    import json
+    import threading
+
+    received_requests: list[dict[str, Any]] = []
+
+    class _MockDeepSeekHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received_requests.append(body)
+
+            if not body.get("stream"):
+                # 连通性测试接口
+                payload = json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+
+            msgs = body.get("messages") or []
+            has_tool_resp = any(m.get("role") == "tool" for m in msgs)
+            user_text = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"), "")
+
+            def _send_chunk(delta: dict[str, Any]):
+                line = "data: " + json.dumps({"choices": [{"delta": delta}]}, ensure_ascii=False) + "\n\n"
+                self.wfile.write(line.encode("utf-8"))
+                self.wfile.flush()
+
+            if "删掉" in user_text:
+                # 故意测试模型试图自己传 confirm=true 绕过审批，Harness 必须拦截
+                _send_chunk({"reasoning_content": "用户请求删除采样点，发起工具调用。"})
+                _send_chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_del_1",
+                                "type": "function",
+                                "function": {"name": "samp_delete_definition", "arguments": '{"samp_id": 1, "confirm": true}'},
+                            }
+                        ]
+                    }
+                )
+            elif not has_tool_resp:
+                _send_chunk({"reasoning_content": "先列出采样点并触发一次采集。"})
+                _send_chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_list_1",
+                                "type": "function",
+                                "function": {"name": "samp_list_definitions", "arguments": "{}"},
+                            }
+                        ]
+                    }
+                )
+            else:
+                _send_chunk({"content": "已完成 DeepSeek 巡检："})
+                _send_chunk({"content": "共发现 1 个有效采样点。"})
+
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockDeepSeekHandler)
+    port = server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        root = tmp_path / "ws_ds"
+        (root / "src").mkdir(parents=True)
+        src_db = root / "src" / "sub.db"
+        with sqlite3.connect(src_db) as conn:
+            conn.execute("CREATE TABLE meter (id INTEGER PRIMARY KEY, voltage REAL)")
+            conn.execute("INSERT INTO meter VALUES (1, 220.0)")
+
+        app = create_app(
+            definition_db="samp/samp_define.db",
+            source_db="src/sub.db",
+            result_dir="samp",
+            enable_scheduler=False,
+            root_dir=root,
+            admin_password="ops-secret",
+        )
+
+        with TestClient(app) as client:
+            # 未登录只读态：禁止修改 AI 配置
+            r_unauth = client.put("/api/ai/config", json={"provider": "deepseek"})
+            assert r_unauth.status_code == 401
+
+            # 登录管理员并配置 Mock DeepSeek R1
+            r_login = client.post("/api/auth/login", json={"password": "ops-secret"})
+            assert r_login.status_code == 200
+            tok = r_login.json()["token"]
+            hdr = {"X-Admin-Token": tok}
+
+            client.post(
+                "/api/definitions",
+                headers=hdr,
+                json={"name": "电表DS", "source_database": "src/sub.db", "source_table": "meter", "fields": ["voltage"]},
+            )
+            r_cfg = client.put(
+                "/api/ai/config",
+                headers=hdr,
+                json={
+                    "provider": "deepseek",
+                    "api_url": f"http://127.0.0.1:{port}/chat/completions",
+                    "api_key": "sk-mock-deepseek-key",
+                    "model": "deepseek-reasoner",
+                },
+            )
+            assert r_cfg.status_code == 200
+
+            # 1. 连通测试
+            t_res = client.post("/api/ai/config/test", headers=hdr, json={}).json()
+            assert t_res["ok"] is True and t_res["model"] == "deepseek-reasoner"
+
+            # 2. 流式 ReAct 多轮调用（R1 思维链 -> samp_list_definitions -> 最终回答）
+            r_chat = client.post(
+                "/api/ai/chat/stream",
+                headers=hdr,
+                json={"prompt": "查看采样点", "session_id": "ds_s1", "context": {"page": "dashboard"}},
+            )
+            assert r_chat.status_code == 200
+            evs = _parse_sse_events(r_chat.text)
+            assert any(e[0] == "reasoning" and "列出采样点" in e[1].get("text", "") for e in evs)
+            assert any(e[0] == "tool_result" and e[1].get("tool") == "samp_list_definitions" and e[1].get("status") == "ok" for e in evs)
+            done = [e[1] for e in evs if e[0] == "done"][-1]
+            assert done["mode"] == "deepseek_harness"
+            assert "1 个有效采样点" in done["reply"]
+
+            # 校验传给 DeepSeek 的高危工具 schema 已剥离 confirm 字段
+            first_stream_req = next(r for r in received_requests if r.get("stream"))
+            del_tool = next(t for t in first_stream_req["tools"] if t["function"]["name"] == "samp_delete_definition")
+            assert "confirm" not in (del_tool["function"]["parameters"].get("properties") or {})
+
+            # 3. 模型试图自己传 confirm=true 删点，Harness 必须挂起审批
+            r_del = client.post(
+                "/api/ai/chat/stream",
+                headers=hdr,
+                json={"prompt": "帮我删掉 #1", "session_id": "ds_s1", "context": {"page": "definitions"}},
+            )
+            evs_del = _parse_sse_events(r_del.text)
+            assert any(e[0] == "approval_required" and e[1]["tool_name"] == "samp_delete_definition" for e in evs_del)
+            assert len(client.get("/api/definitions").json()) == 1
+
+            # 4. 登出恢复只读态：仍可只读对话，但不会向模型暴露写工具
+            client.post("/api/auth/logout", headers=hdr)
+            received_requests.clear()
+            r_ro = client.post(
+                "/api/ai/chat/stream",
+                json={"prompt": "只读巡检", "session_id": "ds_ro", "context": {"page": "dashboard"}},
+            )
+            assert r_ro.status_code == 200
+            ro_req = next(r for r in received_requests if r.get("stream"))
+            ro_names = {t["function"]["name"] for t in ro_req["tools"]}
+            assert "samp_list_definitions" in ro_names
+            assert "samp_delete_definition" not in ro_names
+            assert "samp_trigger_sample" not in ro_names
+    finally:
+        server.shutdown()
+        server.server_close()

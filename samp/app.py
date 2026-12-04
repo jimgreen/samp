@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import logging
 import sqlite3
 import time
@@ -16,6 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .ai_harness import SampAiHarness
 from .exporters import build_parquet_bytes, build_xlsx_workbook, export_capabilities
 from .fleet import FleetAggregator
 from .governance import AuthManager
@@ -86,6 +88,39 @@ class WebhookConfigIn(BaseModel):
     smtp_password: str = ""
     smtp_from: str = ""
     smtp_to: str = ""
+
+
+class AiConfigIn(BaseModel):
+    provider: str = "deepseek"
+    api_url: str | None = None
+    api_key: str | None = None
+    clear_api_key: bool = False
+    model: str | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=1.5)
+    max_tokens: int | None = Field(default=None, ge=256, le=8192)
+    max_steps: int | None = Field(default=None, ge=1, le=12)
+    timeout_sec: float | None = Field(default=None, ge=5.0, le=180.0)
+    system_prompt: str | None = None
+
+
+class AiConfigTestIn(BaseModel):
+    provider: str | None = None
+    api_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    timeout_sec: float | None = None
+
+
+class AiChatIn(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=4000)
+    session_id: str = ""
+    context: dict[str, Any] = Field(default_factory=dict)
+    history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AiApprovalIn(BaseModel):
+    approved: bool = True
+    session_id: str = ""
 
 
 class WebhookTestIn(BaseModel):
@@ -247,6 +282,8 @@ def create_app(
     app.state.auth = auth_manager
     app.state.fleet = fleet_aggregator
     app.state.mcp = mcp_server
+    ai_harness = SampAiHarness(mcp_server, scheduler.runtime_store)
+    app.state.ai_harness = ai_harness
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
     @app.get("/api/config")
@@ -1379,6 +1416,91 @@ def create_app(
         sid = request.headers.get("Mcp-Session-Id", "").strip()
         return {"ok": True, "closed": mcp_server.close_session(sid)}
 
+    # ===================== 6. DeepSeek + MCP AI 助手 Harness 端点 =====================
+
+    def _can_ai_write(request: Request) -> bool:
+        return (not auth_manager.is_enabled()) or auth_manager.is_authenticated(_extract_token(request))
+
+    @app.get("/api/ai/status")
+    def ai_status(request: Request):
+        return ai_harness.get_status(allow_write=_can_ai_write(request))
+
+    @app.get("/api/ai/config")
+    def ai_get_config():
+        return ai_harness.get_config(mask_key=True)
+
+    @app.put("/api/ai/config")
+    def ai_save_config(payload: AiConfigIn):
+        try:
+            return ai_harness.save_config(payload.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/ai/config/test")
+    async def ai_test_config(payload: AiConfigTestIn | None = None):
+        override = payload.model_dump(exclude_none=True) if payload else None
+        try:
+            return await asyncio.to_thread(ai_harness.test_connection, override)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/ai/chat/stream")
+    async def ai_chat_stream(payload: AiChatIn, request: Request):
+        allow_write = _can_ai_write(request)
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+        def _producer() -> None:
+            try:
+                for ev_name, ev_data in ai_harness.run_stream(
+                    prompt=payload.prompt,
+                    context=payload.context,
+                    history=payload.history,
+                    session_id=payload.session_id,
+                    allow_write=allow_write,
+                ):
+                    loop.call_soon_threadsafe(queue.put_nowait, (ev_name, ev_data))
+            except Exception as exc:
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", {"error": str(exc)}))
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        loop.run_in_executor(None, _producer)
+
+        async def _sse_gen():
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                ev_name, ev_data = item
+                encoded = json.dumps(ev_data, ensure_ascii=False, default=str)
+                yield f"event: {ev_name}\ndata: {encoded}\n\n"
+
+        return StreamingResponse(
+            _sse_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/ai/approval/{approval_id}")
+    async def ai_resolve_approval(approval_id: str, payload: AiApprovalIn, request: Request):
+        allow_write = _can_ai_write(request)
+        return await asyncio.to_thread(
+            ai_harness.resolve_approval,
+            approval_id,
+            approved=payload.approved,
+            allow_write=allow_write,
+            session_id=payload.session_id,
+        )
+
+    @app.delete("/api/ai/session/{session_id}")
+    def ai_clear_session(session_id: str):
+        return {"ok": True, "cleared": ai_harness.memory.clear_session(session_id)}
+
     @app.get("/api/health")
     def health():
         return {"status": "ok", "service": "samp", **store.summary(), "scheduler": scheduler.snapshot_summary()}
@@ -1387,12 +1509,13 @@ def create_app(
     async def auth_and_cache_middleware(request: Request, call_next):
         path = request.url.path
         method = request.method.upper()
-        # 启用访问控制时，拦截全部未认证的写操作（放行登录/退出、只读查询以及内部自带读写鉴权的 MCP 端点）
+        # 启用访问控制时，拦截全部未认证的写操作（放行登录/退出、只读查询以及内部自带读写鉴权的 MCP / AI 对话流端点）
         if (
             auth_manager.is_enabled()
             and path.startswith("/api/")
             and method not in ("GET", "HEAD", "OPTIONS")
-            and path not in ("/api/auth/login", "/api/auth/logout", "/api/mcp")
+            and path not in ("/api/auth/login", "/api/auth/logout", "/api/mcp", "/api/ai/chat/stream")
+            and not path.startswith("/api/ai/session/")
         ):
             if not auth_manager.is_authenticated(_extract_token(request)):
                 return JSONResponse(
