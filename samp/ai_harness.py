@@ -1181,7 +1181,8 @@ class SampAiHarness:
                 for d in sorted(dbs, key=lambda x: int(x.get("size_bytes") or 0), reverse=True)[:6]:
                     mb = int(d.get("size_bytes") or 0) / (1024 * 1024)
                     tag = " [孤儿]" if d.get("is_orphan") else ""
-                    lines.append(f"- `{d.get('relative_path')}`：{mb:.2f} MB{tag}")
+                    db_label = d.get("file") or d.get("relative_path") or d.get("filename") or d.get("path") or "-"
+                    lines.append(f"- `{db_label}`：{mb:.2f} MB{tag}")
             if st2 == "ok":
                 ret = pl2["result"].get("policy") or pl2["result"]
                 tool_trace.append({"tool": t2, "risk_level": "read_only", "status": "ok", "elapsed_ms": pl2["elapsed_ms"], "summary": f"enabled={ret.get('enabled')}"})

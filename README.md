@@ -10,7 +10,7 @@
 - **调度与运行监控 (`/runtime`)**：统一 `SamplingScheduler` 支持**周期整点对齐**、**按日/按周定点**、**内置/外部数据库标志位触发（自动复位）**与**同步/异步 REST API 触发**；跨进程防双开调度租约与独立 `samp_runtime.db` 持久化；内置 4 页签——运行状态（近 50 次 Sparkline、异常置顶）、执行日志（按状态筛选）、结果库管理（在线透视、VACUUM 压缩、安全清理、**滚动归档与保留期策略**热冷备/试跑/审计记录）、**越限告警**（内置 **通用 JSON / 企业微信 / 钉钉加签 / 飞书卡片 / 邮件 SMTP** 五种告警通知模板与测试推送、按状态/采样点筛选、一键跳曲线复盘）。
 - **历史查询 (`/query`)**：交互式 Canvas 2D 多量纲曲线图（**同轴 / 归一化 / 分轨**、滚轮缩放、拖拽平移、`Shift` 拉框放大、十字准星读数、上下限参考线与采样点阈值规则自动联动、高基数表 `Top 24 row_key` 上限保护与数值列直取）、**图+表 / 仅整表 / 仅曲线**三视图、**单时刻快照（主键 B-Tree 跳跃扫描）与对比上一时刻 Diff 高亮**、多子表与多 `row_key` 筛选、SQLite 库内聚合（`avg`/`raw`/`max`/`min`/`last`）、实时自动刷新、高清 PNG 及 **CSV / Excel 多工作表 (`.xlsx`) / Apache Parquet (`.parquet`)** 多格式离线导出。
 - **轻量访问控制与离线交付**：可选只读/管理员口令保护（`--admin-password` / `SAMP_ADMIN_PASSWORD` 或顶栏锁按钮在线配置，SQLite 持久化会话重启不断线），值班大屏免登录看图、敏感写操作自动拦检；内置 16 套主题预设（7 浅 + 9 深）与简体中文 / English / Русский 三语实时切换，零外网 CDN 依赖。
-- **内置 A4 软件说明书 (`/manual`)**：全书 14 章、内嵌 38 张真实高清截图（6 大场景 28 步逐图实战教学），支持在线阅读、离线单文件 HTML（`/manual/download/html`）与 A4 标准打印版 PDF（`/manual/download/pdf`）一键下载。
+- **内置 A4 软件说明书 (`/manual`)**：全书 14 章、内嵌 53 张真实高清操作截图（6 大场景 28 步逐图实战教学），支持在线阅读、离线单文件 HTML（`/manual/download/html`）与 A4 标准打印版 PDF（`/manual/download/pdf`）一键下载。
 - **标准 MCP 服务 (`/mcp` & `/api/mcp`)**：面向 AI 助手开放 **Streamable HTTP（推荐，`POST /mcp` / `POST /api/mcp`）** 与 **Stdio（`python -m samp.mcp --transport stdio`）** 双传输接入，支持标准 `initialize`、`tools/list`、`tools/call`、`resources/list`、`resources/read`、`prompts/list`、`prompts/get`；全量 29 个工具均带 `samp_` 模块前缀（支持 `--mcp-tool-prefix` 自定义），严格区分 `[只读]`（18 个）/ `[写操作]`（8 个）/ `[高危写操作]`（3 个）标注，高危删除/清理强制 `confirm=true` 二次确认，并自动衔接管理员口令权限控制。
 - **全站 AI 运维控制台弹窗（DeepSeek + 并发 MCP Agent Harness）**：全站 5 页统一提供顶栏「AI 助手」按钮与 `Ctrl+K` 快捷键唤起，支持 **8 方向自由拖拽缩放 / 右侧停靠调宽 / 16 套主题与三语实时联动**、**左侧历史指令检索与删除**、**日志/结果/分屏独立直览页**（复制/打印/新窗口/下载）以及 **底部等候序列排队、`↳ 插入当前` 实时 Steer、撤回编辑与删除**；直接挂载全部 29 个 MCP 工具实现 `deepseek-chat` / `deepseek-reasoner`（R1 思考链）真流式 ReAct 编排、离线降级与 Human-in-the-Loop 高危审批；后端内置 **64 并发线程池 + `client_id:session_id:run_id` 三级隔离**，支撑 **≥50 人独立并发交互零冲突**（`/api/ai/*`）。
 
@@ -97,4 +97,4 @@ status=1 and voltage>=200 and code in (10, 20) and unit like 'INV-%' and remark 
 ```
 
 - 在线交互式接口文档：`/docs`
-- A4 完整软件说明书（14 章 · 38 图）：[`docs/SAMP软件说明书.html`](docs/SAMP软件说明书.html) / [`docs/SAMP软件说明书.pdf`](docs/SAMP软件说明书.pdf)（Web 端直达 `/manual`）
+- A4 完整软件说明书（14 章 · 53 图）：[`docs/SAMP软件说明书.html`](docs/SAMP软件说明书.html) / [`docs/SAMP软件说明书.pdf`](docs/SAMP软件说明书.pdf)（Web 端直达 `/manual`）
