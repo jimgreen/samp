@@ -2462,33 +2462,34 @@ body {
 .tree-row {
   display: flex;
   align-items: center;
-  gap: 4px;
-  height: 27px;
+  gap: 5px;
+  height: 30px;
   padding-right: 6px;
   border-radius: min(var(--radius-btn), 5px);
   font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 14.5px;
+  font-weight: 700;
   color: var(--text-primary);
   cursor: pointer;
   user-select: none;
   white-space: nowrap;
 }
 .tree-row[data-depth="1"] {
-  height: 26px;
-  font-size: 12.5px;
-  font-weight: 500;
+  height: 27px;
+  font-size: 13px;
+  font-weight: 600;
 }
 .tree-row[data-depth="2"] {
   height: 25px;
-  font-size: 12px;
-  font-weight: 400;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 .tree-row[data-depth="3"] {
-  height: 24px;
-  font-size: 11.5px;
+  height: 23px;
+  font-size: 10.5px;
   font-weight: 400;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
 }
 
 .tree-row:hover {
@@ -3753,20 +3754,24 @@ body.bridge-page {
   bottom: -5px;
 }
 
+.acc-group + .acc-group {
+  margin-top: 4px;
+}
+
 .acc-head {
   display: flex;
   align-items: center;
   gap: 5px;
-  height: 32px;
+  height: 34px;
   padding: 0 6px 0 4px;
   border: 0;
   border-radius: min(var(--radius-btn), 7px);
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 14px;
+  font-size: 15.5px;
   font-weight: 700;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.03em;
   cursor: pointer;
   user-select: none;
   width: 100%;
@@ -3855,13 +3860,13 @@ body.bridge-page {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 10px 7px 22px;
-  border-radius: min(var(--radius-btn), 11px);
+  gap: 7px;
+  padding: 6px 10px 6px 24px;
+  border-radius: min(var(--radius-btn), 10px);
   border: 1px solid transparent;
   color: var(--text-secondary);
   text-decoration: none;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
@@ -3908,8 +3913,8 @@ body.bridge-page {
 }
 
 .portal-nav-item .ico {
-  width: 14px;
-  height: 14px;
+  width: 13.5px;
+  height: 13.5px;
   flex-shrink: 0;
 }
 
