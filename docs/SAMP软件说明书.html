@@ -241,14 +241,15 @@
       gap: 6px;
       padding: 4px 8px;
       border-radius: 7px;
-      color: var(--ink-2);
+      color: var(--ink);
       text-decoration: none;
-      font-size: 12px;
+      font-size: 13px;
+      font-weight: 600;
       line-height: 1.45;
       transition: background 120ms ease, color 120ms ease;
     }
 
-    [data-manual-theme="dark"] .toc-list a { color: #C2D0EE; }
+    [data-manual-theme="dark"] .toc-list a { color: #E2EBFA; }
 
     .toc-list a:hover,
     .toc-list a.active {
@@ -265,7 +266,7 @@
 
     .toc-num {
       font-family: var(--font-mono);
-      font-size: 10.5px;
+      font-size: 11px;
       color: var(--muted);
       min-width: 18px;
     }
@@ -273,6 +274,7 @@
     .toc-sub {
       padding-left: 24px !important;
       font-size: 11.5px !important;
+      font-weight: 400 !important;
       color: var(--muted) !important;
     }
 
@@ -457,24 +459,24 @@
       display: flex;
       align-items: baseline;
       gap: 8px;
-      font-size: 13px;
+      font-size: 13.5px;
     }
 
     .print-toc-item.sub {
       padding-left: 26px;
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--ink-2);
     }
 
     .print-toc-item a {
       color: var(--ink);
       text-decoration: none;
-      font-weight: 600;
+      font-weight: 700;
       white-space: nowrap;
     }
 
     .print-toc-item.sub a {
-      font-weight: 500;
+      font-weight: 400;
       color: var(--ink-2);
     }
 
@@ -1314,8 +1316,8 @@ python -m samp.sampler --root-dir D:\plant_rtdb --poll-seconds 0.5 --max-workers
             <p>缩成图标轨后，鼠标停在底部「软件说明书」图标上，右侧直接弹出「在线阅读 / 下载 HTML / 下载 PDF」三个按钮。</p>
           </div>
           <div class="mini-card">
-            <div class="mini-card-title">4. 分组折叠</div>
-            <p>点「态势总览」「采样配置」「监控与分析」标题栏可以按需收起不常用的分组。</p>
+            <div class="mini-card-title">4. 分组折叠与清晰字级</div>
+            <p>「态势总览」「采样配置」「监控与分析」上级分组采用大号加粗标题（<code>14px</code>），下级菜单项（<code>12.5px</code>）内缩归属，点击标题栏可按需收起分组；源库多级目录树与本说明书多级目录同样遵循上级字号逐级大于下级字号规范。</p>
           </div>
           <div class="mini-card">
             <div class="mini-card-title">5. 拖边缘调宽</div>

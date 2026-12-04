@@ -558,7 +558,7 @@
           ? `<button type="button" class="tree-toggle" data-toggle="${esc(node.path)}" tabindex="-1">${isExpanded ? "▾" : "▸"}</button>`
           : `<span class="tree-toggle leaf"></span>`;
         rows.push(
-          `<div class="tree-row ${isSelected ? "selected" : ""}" data-val="${esc(valAttr)}" title="${esc(`${node.path}/`)}" style="padding-left:${padLeft}px">` +
+          `<div class="tree-row ${isSelected ? "selected" : ""}" data-depth="${Math.min(depth, 3)}" data-val="${esc(valAttr)}" title="${esc(`${node.path}/`)}" style="padding-left:${padLeft}px">` +
             `${toggleHtml}${FOLDER_SVG}` +
             `<span class="tree-name">${esc(node.name)}</span>` +
             `${badgeHtml}` +
