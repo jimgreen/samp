@@ -2645,3 +2645,193 @@ def test_ai_harness_deepseek_streaming_react_reasoning_and_auth(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ai_harness_50_concurrent_users_steer_cancel_and_isolation(tmp_path):
+    """验证后端支持 >=50 人同时独立并发 AI 交互零冲突，及运行中实时 Steer 注入、Cancel 中止与跨端防串台。"""
+    import concurrent.futures
+    import http.server
+    import json
+    import threading
+    import time
+
+    class _ConcurrentMockDeepSeek(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            msgs = body.get("messages") or []
+            user_msgs = [str(m.get("content") or "") for m in msgs if m.get("role") == "user"]
+            first_u = user_msgs[0] if user_msgs else ""
+            has_tool = any(m.get("role") == "tool" for m in msgs)
+            steer_notes = [u for u in user_msgs[1:] if "实时补充/修正" in u]
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+
+            def _emit(delta: dict[str, Any]):
+                line = "data: " + json.dumps({"choices": [{"delta": delta}]}, ensure_ascii=False) + "\n\n"
+                self.wfile.write(line.encode("utf-8"))
+                self.wfile.flush()
+
+            if not has_tool:
+                # 稍微延迟，保证 50 人并发重叠以及 steer / cancel 在执行窗口内到达
+                delay = 0.25 if ("user_05" in first_u or "user_10" in first_u) else 0.03
+                time.sleep(delay)
+                _emit(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_c1",
+                                "type": "function",
+                                "function": {"name": "samp_list_definitions", "arguments": "{}"},
+                            }
+                        ]
+                    }
+                )
+            else:
+                if "user_10" in first_u:
+                    time.sleep(0.25)
+                suffix = f" | STEER_OK:{steer_notes[-1]}" if steer_notes else ""
+                _emit({"content": f"ACK[{first_u}]{suffix}"})
+
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ConcurrentMockDeepSeek)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    try:
+        root = tmp_path / "ws_50u"
+        (root / "src").mkdir(parents=True)
+        src_db = root / "src" / "sub.db"
+        with sqlite3.connect(src_db) as conn:
+            conn.execute("CREATE TABLE meter (id INTEGER PRIMARY KEY, voltage REAL)")
+            conn.execute("INSERT INTO meter VALUES (1, 221.0)")
+
+        app = create_app(
+            definition_db="samp/samp_define.db",
+            source_db="src/sub.db",
+            result_dir="samp",
+            enable_scheduler=False,
+            root_dir=root,
+        )
+
+        with TestClient(app) as client:
+            st = client.get("/api/ai/status").json()
+            assert st["max_concurrency"] >= 64
+
+            created = client.post(
+                "/api/definitions",
+                json={"name": "并发电表", "source_database": "src/sub.db", "source_table": "meter", "fields": ["voltage"]},
+            )
+            assert created.status_code == 200
+            samp_id = created.json()["id"]
+
+            client.put(
+                "/api/ai/config",
+                json={
+                    "provider": "deepseek",
+                    "api_url": f"http://127.0.0.1:{mock_port}/chat/completions",
+                    "api_key": "sk-50-users-test",
+                    "model": "deepseek-chat",
+                },
+            )
+
+            # 1. 跨 client_id 高危审批防串台验证
+            harness = app.state.ai_harness
+            apr_a = harness.memory.create_approval(
+                client_id="client_A",
+                session_id="sess_A",
+                tool_name="samp_delete_definition",
+                risk_level="destructive",
+                arguments={"samp_id": samp_id},
+                summary="del",
+            )
+            # client_B 不能批准 client_A 的审批单
+            r_cross = client.post(
+                f"/api/ai/approval/{apr_a['approval_id']}",
+                json={"approved": True, "client_id": "client_B", "session_id": "sess_A"},
+            ).json()
+            assert r_cross["ok"] is False
+            assert len(client.get("/api/definitions").json()) == 1
+            # client_A 取消自己的审批单成功
+            r_self = client.post(
+                f"/api/ai/approval/{apr_a['approval_id']}",
+                json={"approved": False, "client_id": "client_A", "session_id": "sess_A"},
+            ).json()
+            assert r_self["ok"] is True and r_self["approved"] is False
+
+            # 2. 50 个独立用户真并发流式执行 + 精确 Steer 与 Cancel 隔离验证
+            num_users = 50
+            results: dict[int, list[tuple[str, dict[str, Any]]]] = {}
+
+            def _run_user(i: int) -> tuple[int, list[tuple[str, dict[str, Any]]]]:
+                cid = f"user_{i:02d}"
+                sid = f"sess_{i:02d}"
+                rid = f"run_{i:02d}"
+                evs = list(
+                    harness.run_stream(
+                        prompt=f"巡检请求-{cid}",
+                        context={"page": "dashboard"},
+                        session_id=sid,
+                        client_id=cid,
+                        run_id=rid,
+                        allow_write=True,
+                    )
+                )
+                return i, evs
+
+            def _midflight_ops():
+                # 等待 user_05 和 user_10 注册进入活跃任务表
+                for _ in range(80):
+                    if harness.memory._active_runs.get("run_05") and harness.memory._active_runs.get("run_10"):
+                        break
+                    time.sleep(0.01)
+                # 跨端非法 steer（user_06 尝试向 user_05 的 run_05 插队）必须被拒绝
+                bad_steer = harness.steer_run("非法串台", client_id="user_06", run_id="run_05")
+                assert bad_steer["injected"] is False
+                # 合法 steer（user_05 向自己插入补充指令）必须成功
+                good_steer = harness.steer_run("补充只看电压", client_id="user_05", run_id="run_05")
+                assert good_steer["injected"] is True
+                # 跨端非法 cancel（user_06 尝试中止 user_10）必须返回 0
+                bad_cancel = harness.cancel_run(client_id="user_06", run_id="run_10")
+                assert bad_cancel["count"] == 0
+                # 合法 cancel（user_10 中止自己）必须成功
+                good_cancel = harness.cancel_run(client_id="user_10", run_id="run_10")
+                assert good_cancel["count"] == 1
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=num_users + 2) as pool:
+                futs = [pool.submit(_run_user, i) for i in range(num_users)]
+                op_fut = pool.submit(_midflight_ops)
+                op_fut.result(timeout=15)
+                for f in concurrent.futures.as_completed(futs, timeout=30):
+                    idx, evs = f.result()
+                    results[idx] = evs
+
+            assert len(results) == num_users
+            # user_10 精确中止
+            assert any(e[0] == "cancelled" for e in results[10])
+            # user_05 精确落实实时插入的补充指令
+            done_05 = [e[1] for e in results[5] if e[0] == "done"][-1]
+            assert "ACK[巡检请求-user_05]" in done_05["reply"]
+            assert "补充只看电压" in done_05["reply"]
+            assert done_05["steers"] == ["补充只看电压"]
+            # 其余 48 个用户全部独立完成、回复一一对应、0 串台
+            for i in range(num_users):
+                if i in (5, 10):
+                    continue
+                done_ev = [e[1] for e in results[i] if e[0] == "done"]
+                assert len(done_ev) == 1, f"user_{i:02d} failed: {results[i]}"
+                assert f"ACK[巡检请求-user_{i:02d}]" in done_ev[0]["reply"]
+                assert "补充只看电压" not in done_ev[0]["reply"]
+            # 全部结束后活跃任务池必须彻底清空无泄漏
+            assert harness.memory.concurrency_stats()["active_runs"] == 0
+    finally:
+        mock_srv.shutdown()
+        mock_srv.server_close()

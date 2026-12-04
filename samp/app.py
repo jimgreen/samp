@@ -113,13 +113,29 @@ class AiConfigTestIn(BaseModel):
 
 class AiChatIn(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=4000)
+    client_id: str = ""
     session_id: str = ""
+    run_id: str = ""
     context: dict[str, Any] = Field(default_factory=dict)
     history: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class AiSteerIn(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+    client_id: str = ""
+    session_id: str = ""
+    run_id: str = ""
+
+
+class AiCancelIn(BaseModel):
+    client_id: str = ""
+    session_id: str = ""
+    run_id: str = ""
+
+
 class AiApprovalIn(BaseModel):
     approved: bool = True
+    client_id: str = ""
     session_id: str = ""
 
 
@@ -271,6 +287,8 @@ def create_app(
         try:
             yield
         finally:
+            if getattr(app.state, "ai_harness", None) is not None:
+                app.state.ai_harness.shutdown()
             if enable_scheduler:
                 scheduler.stop()
             else:
@@ -1449,6 +1467,8 @@ def create_app(
         allow_write = _can_ai_write(request)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+        run_id_holder = [payload.run_id or f"run_{int(time.time() * 1000)}_{id(request) & 0xFFFF:x}"]
+        finished = [False]
 
         def _producer() -> None:
             try:
@@ -1457,24 +1477,36 @@ def create_app(
                     context=payload.context,
                     history=payload.history,
                     session_id=payload.session_id,
+                    client_id=payload.client_id,
+                    run_id=run_id_holder[0],
                     allow_write=allow_write,
                 ):
                     loop.call_soon_threadsafe(queue.put_nowait, (ev_name, ev_data))
             except Exception as exc:
                 loop.call_soon_threadsafe(queue.put_nowait, ("error", {"error": str(exc)}))
             finally:
+                finished[0] = True
                 loop.call_soon_threadsafe(queue.put_nowait, None)
 
-        loop.run_in_executor(None, _producer)
+        loop.run_in_executor(ai_harness.executor, _producer)
 
         async def _sse_gen():
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                ev_name, ev_data = item
-                encoded = json.dumps(ev_data, ensure_ascii=False, default=str)
-                yield f"event: {ev_name}\ndata: {encoded}\n\n"
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    ev_name, ev_data = item
+                    encoded = json.dumps(ev_data, ensure_ascii=False, default=str)
+                    yield f"event: {ev_name}\ndata: {encoded}\n\n"
+            finally:
+                # 若客户端异常断开或关闭页面，立刻置位取消释放并发线程，防止 50+ 人场景线程泄漏
+                if not finished[0]:
+                    ai_harness.cancel_run(
+                        client_id=payload.client_id,
+                        run_id=run_id_holder[0],
+                        session_id=payload.session_id,
+                    )
 
         return StreamingResponse(
             _sse_gen(),
@@ -1486,6 +1518,23 @@ def create_app(
             },
         )
 
+    @app.post("/api/ai/steer")
+    def ai_steer_run(payload: AiSteerIn):
+        return ai_harness.steer_run(
+            payload.text,
+            client_id=payload.client_id,
+            run_id=payload.run_id,
+            session_id=payload.session_id,
+        )
+
+    @app.post("/api/ai/cancel")
+    def ai_cancel_run(payload: AiCancelIn):
+        return ai_harness.cancel_run(
+            client_id=payload.client_id,
+            run_id=payload.run_id,
+            session_id=payload.session_id,
+        )
+
     @app.post("/api/ai/approval/{approval_id}")
     async def ai_resolve_approval(approval_id: str, payload: AiApprovalIn, request: Request):
         allow_write = _can_ai_write(request)
@@ -1495,11 +1544,12 @@ def create_app(
             approved=payload.approved,
             allow_write=allow_write,
             session_id=payload.session_id,
+            client_id=payload.client_id,
         )
 
     @app.delete("/api/ai/session/{session_id}")
-    def ai_clear_session(session_id: str):
-        return {"ok": True, "cleared": ai_harness.memory.clear_session(session_id)}
+    def ai_clear_session(session_id: str, client_id: str = ""):
+        return {"ok": True, "cleared": ai_harness.memory.clear_session(session_id, client_id=client_id)}
 
     @app.get("/api/health")
     def health():
@@ -1514,7 +1564,7 @@ def create_app(
             auth_manager.is_enabled()
             and path.startswith("/api/")
             and method not in ("GET", "HEAD", "OPTIONS")
-            and path not in ("/api/auth/login", "/api/auth/logout", "/api/mcp", "/api/ai/chat/stream")
+            and path not in ("/api/auth/login", "/api/auth/logout", "/api/mcp", "/api/ai/chat/stream", "/api/ai/steer", "/api/ai/cancel")
             and not path.startswith("/api/ai/session/")
         ):
             if not auth_manager.is_authenticated(_extract_token(request)):

@@ -12,7 +12,7 @@
 - **轻量访问控制与离线交付**：可选只读/管理员口令保护（`--admin-password` / `SAMP_ADMIN_PASSWORD` 或顶栏锁按钮在线配置，SQLite 持久化会话重启不断线），值班大屏免登录看图、敏感写操作自动拦检；内置 16 套主题预设（7 浅 + 9 深）与简体中文 / English / Русский 三语实时切换，零外网 CDN 依赖。
 - **内置 A4 软件说明书 (`/manual`)**：全书 14 章、内嵌 38 张真实高清截图（6 大场景 28 步逐图实战教学），支持在线阅读、离线单文件 HTML（`/manual/download/html`）与 A4 标准打印版 PDF（`/manual/download/pdf`）一键下载。
 - **标准 MCP 服务 (`/mcp` & `/api/mcp`)**：面向 AI 助手开放 **Streamable HTTP（推荐，`POST /mcp` / `POST /api/mcp`）** 与 **Stdio（`python -m samp.mcp --transport stdio`）** 双传输接入，支持标准 `initialize`、`tools/list`、`tools/call`、`resources/list`、`resources/read`、`prompts/list`、`prompts/get`；全量 29 个工具均带 `samp_` 模块前缀（支持 `--mcp-tool-prefix` 自定义），严格区分 `[只读]`（18 个）/ `[写操作]`（8 个）/ `[高危写操作]`（3 个）标注，高危删除/清理强制 `confirm=true` 二次确认，并自动衔接管理员口令权限控制。
-- **全站 AI 运维助手弹窗（DeepSeek + MCP Agent Harness）**：全站 5 页统一提供顶栏「AI 助手」按钮与 `Ctrl+K` 快捷键唤起（支持悬浮可拖拽与右侧停靠双形态、16 套主题与三语联动）；直接挂载全部 29 个 MCP 工具实现 `deepseek-chat` / `deepseek-reasoner`（R1 思考链）真流式 ReAct 编排、离线 Harness 自动降级、Human-in-the-Loop 高危二次确认卡片与页面上下文感知联动（`/api/ai/*`）。
+- **全站 AI 运维控制台弹窗（DeepSeek + 并发 MCP Agent Harness）**：全站 5 页统一提供顶栏「AI 助手」按钮与 `Ctrl+K` 快捷键唤起，支持 **8 方向自由拖拽缩放 / 右侧停靠调宽 / 16 套主题与三语实时联动**、**左侧历史指令检索与删除**、**日志/结果/分屏独立直览页**（复制/打印/新窗口/下载）以及 **底部等候序列排队、`↳ 插入当前` 实时 Steer、撤回编辑与删除**；直接挂载全部 29 个 MCP 工具实现 `deepseek-chat` / `deepseek-reasoner`（R1 思考链）真流式 ReAct 编排、离线降级与 Human-in-the-Loop 高危审批；后端内置 **64 并发线程池 + `client_id:session_id:run_id` 三级隔离**，支撑 **≥50 人独立并发交互零冲突**（`/api/ai/*`）。
 
 ## MCP 接入示例（供 AI 客户端调用）
 
@@ -86,10 +86,10 @@ status=1 and voltage>=200 and code in (10, 20) and unit like 'INV-%' and remark 
 
 ## 测试与文档
 
-内置 `tests/test_samp.py` 共 **40 项** 端到端自动化单元测试（Python 3.11+ 全绿），覆盖存储布局、整表与多采集项、定点与触发调度、跨年曲线与多格式导出、生产治理（归档/越限/5 模板通知/权限）、多节点边缘汇聚、在线说明书下载、MCP（Streamable HTTP / 鉴权 / 只读 / 自定义前缀 / Stdio 子进程）以及 DeepSeek + Harness AI 助手全链路：
+内置 `tests/test_samp.py` 共 **41 项** 端到端自动化单元测试（Python 3.11+ 全绿），覆盖存储布局、整表与多采集项、定点与触发调度、跨年曲线与多格式导出、生产治理（归档/越限/5 模板通知/权限）、多节点边缘汇聚、在线说明书下载、MCP（Streamable HTTP / 鉴权 / 只读 / 自定义前缀 / Stdio 子进程）以及 DeepSeek + Harness AI 控制台（含 50 人真并发隔离与 Steer/Cancel）全链路：
 
 ```powershell
-# 全量 40 项回归测试
+# 全量 41 项回归测试
 .\.venv\Scripts\python.exe -m pytest -q
 
 # 仅跑 MCP 与 DeepSeek AI Harness 相关测试

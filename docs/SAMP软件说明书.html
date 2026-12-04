@@ -984,8 +984,8 @@
         <li><a href="#ch-11"><span class="toc-num">11</span>REST API、MCP、AI 助手与单测</a></li>
         <li><a class="toc-sub" href="#sec-11-1">11.1 Python 调用代码</a></li>
         <li><a class="toc-sub" href="#sec-11-2">11.2 MCP 服务模块与 AI 接入</a></li>
-        <li><a class="toc-sub" href="#sec-11-3">11.3 全站 AI 助手（DeepSeek + Harness）</a></li>
-        <li><a class="toc-sub" href="#sec-11-4">11.4 自动化单元测试（40 项）</a></li>
+        <li><a class="toc-sub" href="#sec-11-3">11.3 全站 AI 控制台（DeepSeek + 并发 Harness）</a></li>
+        <li><a class="toc-sub" href="#sec-11-4">11.4 自动化单元测试（41 项）</a></li>
         <li><a href="#ch-12"><span class="toc-num">12</span>常见问题排查与调优经验</a></li>
         <li><a href="#ch-13"><span class="toc-num">13</span>附录：快捷键与直达链接参数</a></li>
         <li><a href="#ch-14"><span class="toc-num">14</span>项目总结</a></li>
@@ -1008,7 +1008,7 @@
           <h1>SAMP 智能采样服务<br>软件说明书</h1>
           <p class="cover-sub">SQLite RTDB Sampling Service — User &amp; Operations Manual (v0.2.0)</p>
           <p class="cover-lead">
-            本手册面向现场实施、运行值班及二次开发工程师，按日常真实工作顺序详细说明 SAMP 的项目背景、安装部署、各 Web 业务工作台逐项控件操作、6 套带逐步实拍截图的实操教学、REST API 接口清单、标准 MCP 服务接入、基于 DeepSeek + Harness 的全站 AI 运维助手弹窗、40 项自动化测试体系及常见问题排查。版面按标准 A4 纸张（左侧预留 18mm 装订边距）排版，内嵌全部 38 张高清界面截图，支持在线阅读、离线单文件 HTML 打开以及直接打印装订成册。
+            本手册面向现场实施、运行值班及二次开发工程师，按日常真实工作顺序详细说明 SAMP 的项目背景、安装部署、各 Web 业务工作台逐项控件操作、6 套带逐步实拍截图的实操教学、REST API 接口清单、标准 MCP 服务接入、基于 DeepSeek + Harness 的全站 AI 运维控制台弹窗（支持自由缩放、历史管理、独立结果直览/分屏、指令排队/插入与 ≥50 人真并发隔离）、41 项自动化测试体系及常见问题排查。版面按标准 A4 纸张（左侧预留 18mm 装订边距）排版，内嵌全部 38 张高清界面截图，支持在线阅读、离线单文件 HTML 打开以及直接打印装订成册。
           </p>
 
           <table class="cover-meta-table">
@@ -1057,8 +1057,8 @@
           <li class="print-toc-item sub"><a href="#lab-6">示例 6：拆进程部署、异常排查与清理孤儿库标准做法</a><span class="print-toc-dots"></span><span class="print-toc-meta">图 6-1 ～ 6-5</span></li>
           <li class="print-toc-item"><a href="#ch-11">第 11 章　REST API、MCP 服务、AI 助手与自动化测试</a><span class="print-toc-dots"></span><span class="print-toc-meta">CH 11</span></li>
           <li class="print-toc-item sub"><a href="#sec-11-2">11.2 MCP 服务模块与 AI 客户端接入（29 工具 / 7 资源 / 4 提示词）</a><span class="print-toc-dots"></span><span class="print-toc-meta">MCP</span></li>
-          <li class="print-toc-item sub"><a href="#sec-11-3">11.3 全站 AI 运维助手弹窗（DeepSeek + MCP Agent Harness）</a><span class="print-toc-dots"></span><span class="print-toc-meta">AI HARNESS</span></li>
-          <li class="print-toc-item sub"><a href="#sec-11-4">11.4 自动化单元测试体系（tests/test_samp.py · 40 项 pytest）</a><span class="print-toc-dots"></span><span class="print-toc-meta">PYTEST</span></li>
+          <li class="print-toc-item sub"><a href="#sec-11-3">11.3 全站 AI 运维控制台弹窗（DeepSeek + 并发 Harness）</a><span class="print-toc-dots"></span><span class="print-toc-meta">AI HARNESS</span></li>
+          <li class="print-toc-item sub"><a href="#sec-11-4">11.4 自动化单元测试体系（tests/test_samp.py · 41 项 pytest）</a><span class="print-toc-dots"></span><span class="print-toc-meta">PYTEST</span></li>
           <li class="print-toc-item"><a href="#ch-12">第 12 章　常见问题排查与现场调优经验</a><span class="print-toc-dots"></span><span class="print-toc-meta">CH 12</span></li>
           <li class="print-toc-item"><a href="#ch-13">第 13 章　附录：快捷键与直达链接参数</a><span class="print-toc-dots"></span><span class="print-toc-meta">CH 13</span></li>
           <li class="print-toc-item"><a href="#ch-14">第 14 章　项目总结</a><span class="print-toc-dots"></span><span class="print-toc-meta">CH 14</span></li>
@@ -1266,7 +1266,7 @@ python -m samp.sampler --root-dir D:\plant_rtdb --poll-seconds 0.5 --max-workers
               <tr><td><code>/manual/download/html</code></td><td>一键下载离线单文件 <code>SAMP软件说明书.html</code>（38 张图全在里面）</td></tr>
               <tr><td><code>/manual/download/pdf</code></td><td>一键下载 A4 排版 <code>SAMP软件说明书.pdf</code>（适合打印或邮件发人）</td></tr>
               <tr><td><code>/docs</code></td><td>Swagger 交互式接口文档，可以直接在线试调所有 REST API</td></tr>
-              <tr><td><code>/mcp</code> 或 <code>/api/mcp</code></td><td>标准 Streamable HTTP MCP 服务端点（供 AI 助手直接调用 28 个 SAMP 工具与资源，元信息见 <code>GET /api/mcp/info</code>）</td></tr>
+              <tr><td><code>/mcp</code> 或 <code>/api/mcp</code></td><td>标准 Streamable HTTP MCP 服务端点（供 AI 助手直接调用 29 个 SAMP 工具与资源，元信息见 <code>GET /api/mcp/info</code>）</td></tr>
             </tbody>
           </table>
         </div>
@@ -1614,9 +1614,10 @@ curl -X POST "http://127.0.0.1:8877/api/trigger/%E5%BC%80%E5%85%B3%E5%8F%98%E4%B
               <tr><td><code>GET /api/auth/status</code> · <code>POST /login</code> · <code>/logout</code> · <code>PUT /config</code></td><td>查询只读/管理员态、口令登录（Cookie 持久化会话）、登出与在线启停保护。</td></tr>
               <tr><td rowspan="2">MCP 协议</td><td><code>POST /mcp</code> · <code>POST /api/mcp</code></td><td>Streamable HTTP MCP 入口，支持 <code>initialize</code> / <code>tools/list</code> / <code>tools/call</code> / <code>resources/*</code> / <code>prompts/*</code>（29 个 <code>samp_*</code> 工具：18 只读 / 8 写操作 / 3 高危写操作强制 <code>confirm=true</code>）。</td></tr>
               <tr><td><code>GET /api/mcp/info</code> · <code>DELETE /mcp</code></td><td>查看 MCP 接入配置与按安全级别分类的工具清单；注销 MCP 会话。</td></tr>
-              <tr><td rowspan="3">AI 助手<br>Harness</td><td><code>GET /api/ai/status</code> · <code>GET / PUT /api/ai/config</code></td><td>查询 AI Harness 运行态；读写 DeepSeek / OpenAI 兼容 / Ollama / 离线配置（API Key 持久化至 <code>samp_runtime.db</code>，永不回传明文）。</td></tr>
-              <tr><td><code>POST /api/ai/config/test</code> · <code>POST /api/ai/chat/stream</code></td><td>测试模型连通性；SSE 真流式 ReAct 对话入口（推送思考链、MCP 工具轨迹、高危审批单与 UI 联动动作）。</td></tr>
-              <tr><td><code>POST /api/ai/approval/{approval_id}</code> · <code>DELETE /api/ai/session/{sid}</code></td><td>人工确认或取消挂起的高危 MCP 工具操作；清空会话记忆。</td></tr>
+              <tr><td rowspan="4">AI 控制台<br>Harness</td><td><code>GET /api/ai/status</code> · <code>GET / PUT /api/ai/config</code></td><td>查询 AI Harness 运行态（含当前并发上限与活跃会话统计）；读写 DeepSeek / OpenAI 兼容 / Ollama / 离线配置（API Key 持久化至 <code>samp_runtime.db</code>，永不回传明文）。</td></tr>
+              <tr><td><code>POST /api/ai/config/test</code> · <code>POST /api/ai/chat/stream</code></td><td>测试模型连通性；SSE 真流式 ReAct 对话入口（按 <code>client_id</code> + <code>session_id</code> + <code>run_id</code> 三级隔离，独立 64 并发线程池支撑 ≥50 人同时交互，推送思考链、MCP 工具轨迹、高危审批单与 UI 联动动作）。</td></tr>
+              <tr><td><code>POST /api/ai/steer</code> · <code>POST /api/ai/cancel</code></td><td>向本客户端（严格校验 <code>client_id</code> 归属）运行中任务实时插入补充/修正指令，或立即中止当前流式执行。</td></tr>
+              <tr><td><code>POST /api/ai/approval/{approval_id}</code> · <code>DELETE /api/ai/session/{sid}</code></td><td>人工确认/取消本人挂起的高危 MCP 工具操作（跨端越权拦截）；按 <code>client_id</code> 隔离清空会话记忆。</td></tr>
               <tr><td rowspan="2">软件说明书</td><td><code>GET /manual</code></td><td>在线打开本图文说明书。</td></tr>
               <tr><td><code>GET /manual/download/html</code> · <code>/pdf</code></td><td>下载离线 HTML 或 A4 PDF 附件。</td></tr>
             </tbody>
@@ -1754,9 +1755,9 @@ python -m samp.mcp --transport stdio --root-dir D:\codex\workspace --mcp-tool-pr
           <strong>AI 接入安全建议：</strong>给日常值班问答机器人接 SAMP 时，建议直接连只读 MCP（<code>python -m samp.mcp --read-only</code>），或者给主 Web 开启管理员口令而不把口令发给只读机器人。需要让 AI 辅助建点、消警或清理归档时，再授予管理员口令，并依赖高危工具的 <code>confirm=true</code> 二次确认护栏把关。
         </div>
 
-        <h3 id="sec-11-3">11.3 全站 AI 运维助手弹窗（DeepSeek + MCP Agent Harness）</h3>
+        <h3 id="sec-11-3">11.3 全站 AI 运维控制台弹窗（DeepSeek + 并发 MCP Agent Harness）</h3>
         <p>
-          为了把上面 29 个 MCP 工具直接变成现场值班员「点一下就能干活」的随身助手，SAMP 内置了 <code>samp/ai_harness.py</code> 后端引擎与 <code>samp/web/ai_assistant.js</code> 前端交互弹窗，已自动挂载到全站 5 个页面（<code>/dashboard</code>、<code>/definitions</code>、<code>/runtime</code>、<code>/query</code>、<code>/fleet</code>）。点击顶栏 <strong>「AI 助手」</strong> 按钮或按快捷键 <span class="kbd">Ctrl</span> + <span class="kbd">K</span> 即可随时唤起。
+          为了把上面 29 个 MCP 工具直接变成现场值班员「点一下就能干活」的随身运维控制台，SAMP 内置了 <code>samp/ai_harness.py</code> 后端并发引擎与 <code>samp/web/ai_assistant.js</code> 前端交互控制台，已自动挂载到全站 5 个页面（<code>/dashboard</code>、<code>/definitions</code>、<code>/runtime</code>、<code>/query</code>、<code>/fleet</code>）。点击顶栏 <strong>「AI 助手」</strong> 按钮或按快捷键 <span class="kbd">Ctrl</span> + <span class="kbd">K</span> 即可随时唤起。
         </p>
 
         <div class="tbl-wrap">
@@ -1764,32 +1765,36 @@ python -m samp.mcp --transport stdio --root-dir D:\codex\workspace --mcp-tool-pr
             <thead><tr><th>能力维度</th><th>实现机制与实用价值</th></tr></thead>
             <tbody>
               <tr>
-                <td><strong>DeepSeek V3/R1 真流式 ReAct</strong></td>
-                <td>原生对接 <code>deepseek-chat</code>（V3 极速工具编排）与 <code>deepseek-reasoner</code>（R1 实时流式折叠展示 <code>reasoning_content</code> 思考链），同时兼容任意 OpenAI 接口与本地 Ollama；纯标准库 SSE 流式解析，零额外第三方依赖。</td>
+                <td><strong>自由缩放与全主题跟随</strong></td>
+                <td>悬浮态支持 <strong>8 方向边缘/四角自由拖拽缩放</strong>（含右下角斜纹握柄 <code>.ai-rz-se</code>）、标题栏拖动定位、一键大窗切换，尺寸与位置持久化；右侧停靠态贴齐顶栏（<code>top: 54px</code> 不遮挡主题/语言菜单）并支持左缘拖拽调宽；100% 绑定主画面 16 套 <code>data-theme</code> CSS 变量与中/英/俄三语体系，明暗主题实时联动。</td>
               </tr>
               <tr>
-                <td><strong>离线 Harness 无缝降级</strong></td>
-                <td>现场无外网或未配置 API Key 时自动切换本地规则 Harness，同样通过真实 MCP 工具闭环完成：3 工具串联每日值班巡检、失败日志排障、源库/源表探索、越限告警查看/消警、立即触发采样、趋势统计、结果库存储与多节点跨站巡检。</td>
+                <td><strong>左侧历史指令管理</strong></td>
+                <td>内置可折叠/内嵌/悬浮切换的左侧历史指令栏（支持右缘拖拽调宽），提供关键词高亮检索、时间段筛选与状态筛选；支持单条删除、删除当前筛选结果与清空历史（均经二次确认弹窗，自动保护运行中任务），并在右键菜单提供重用与清理入口。</td>
               </tr>
               <tr>
-                <td><strong>Human-in-the-Loop 高危审批</strong></td>
-                <td>将 MCP 工具转为 Function Calling Schema 时主动剥离高危工具的 <code>confirm</code> 参数，防止模型自行传参绕过；一旦触发删除采样点、正式归档清理或物理删除结果库，Harness 自动暂停并向弹窗推送红色警示确认卡片，必须由人工点击「确认执行」才真正落盘。</td>
+                <td><strong>独立结果直览页与分屏</strong></td>
+                <td>顶部提供 <strong>日志 / 结果 / 分屏</strong> 三视图切换，宽窗下支持拖拽调整分屏比例；独立结果页清晰渲染报告卡片与关联 MCP 工具明细，支持上/下一份结果切换、原文/网页视图切换（内嵌 HTML 自动同步主题）、复制、打印/另存 PDF、新窗口打开与一键下载。</td>
               </tr>
               <tr>
-                <td><strong>页面上下文感知与 UI 联动</strong></td>
-                <td>弹窗自动感知当前所在页面与选中 <code>samp_id</code>，动态切换场景化快捷指令条；执行结果自动附带「打开趋势分析」「排查运行日志」「打开结果库管理」「刷新当前页」等可执行联动按钮，写操作生效后自动派发页面刷新事件。</td>
+                <td><strong>指令排队、实时插入与删除</strong></td>
+                <td>执行耗时指令期间继续提交新指令将自动进入底部 <strong>「等候序列」</strong> 托盘，支持上/下调序、撤回输入框编辑、删除，当前任务结束后按序自动续跑；点击等候项 <strong>「↳ 插入当前」</strong> 即时调用 <code>POST /api/ai/steer</code> 将补充/修正指令注入运行中会话，底部输入框亦支持 <span class="kbd">↑</span>/<span class="kbd">↓</span> 翻阅历史指令。</td>
               </tr>
               <tr>
-                <td><strong>悬浮/停靠双形态与权限联动</strong></td>
-                <td>支持可拖拽悬浮窗与右侧贴边停靠抽屉一键切换，16 套主题与中/英/俄三语无缝适配，切页保持对话不中断；内嵌零跳页配置抽屉（支持 <code>DEEPSEEK_API_KEY</code> 环境变量或库内脱敏保存 + 一键测通）；只读模式下自动屏蔽写工具与高危审批，只放行巡检与查询。</td>
+                <td><strong>≥50 人真并发零冲突后端</strong></td>
+                <td><code>SampAiHarness</code> 内置独立 <strong>64 并发线程池</strong>（可通过环境变量 <code>SAMP_AI_MAX_CONCURRENCY</code> 上调），与采集调度线程完全解耦；每个浏览器端自动生成持久化 <code>client_id</code>，后端按 <code>client_id:session_id:run_id</code> 三级隔离记忆池（2048 会话上限）与活跃任务池，<code>steer</code> / <code>cancel</code> / <code>approval</code> / <code>delete session</code> 均强制校验归属防止串台，SSE 客户端断连自动触发 <code>cancel_run()</code> 回收线程。</td>
+              </tr>
+              <tr>
+                <td><strong>DeepSeek V3/R1、离线降级与高危审批</strong></td>
+                <td>原生对接 <code>deepseek-chat</code> 与 <code>deepseek-reasoner</code>（R1 实时流式折叠思考链）及 OpenAI 兼容/Ollama 接口；无外网或未配 Key 时无缝降级为本地规则 Harness 闭环执行真实 MCP 工具；高危工具 Schema 主动剥离 <code>confirm</code> 参数防绕过，触发删点/清理/删库时暂停并弹出人工审批卡片，只读权限下自动屏蔽写工具。</td>
               </tr>
             </tbody>
           </table>
         </div>
 
-        <h3 id="sec-11-4">11.4 自动化单元测试体系（tests/test_samp.py · 40 项 pytest）</h3>
+        <h3 id="sec-11-4">11.4 自动化单元测试体系（tests/test_samp.py · 41 项 pytest）</h3>
         <p>
-          SAMP 的全部核心能力都配有自动化端到端回归测试，集中在 <code>tests/test_samp.py</code>（共 <strong>40 项</strong> <code>pytest</code> 用例，基于 <strong>Python 3.11+</strong> 验证全绿）。每次迭代改完代码、发布前或在现场工控机做完环境部署，只要跑一遍全量测试，二十秒内就能确认数据库布局、调度器、接口契约、导出、告警、多节点汇聚、MCP 协议和 DeepSeek AI Harness 没有回归破坏。
+          SAMP 的全部核心能力都配有自动化端到端回归测试，集中在 <code>tests/test_samp.py</code>（共 <strong>41 项</strong> <code>pytest</code> 用例，基于 <strong>Python 3.11+</strong> 验证全绿）。每次迭代改完代码、发布前或在现场工控机做完环境部署，只要跑一遍全量测试，二十余秒内就能确认数据库布局、调度器、接口契约、导出、告警、多节点汇聚、MCP 协议与 50+ 人并发 DeepSeek AI Harness 没有回归破坏。
         </p>
 
         <div class="tbl-wrap">
@@ -1832,16 +1837,16 @@ python -m samp.mcp --transport stdio --root-dir D:\codex\workspace --mcp-tool-pr
                 <td><code>test_manual_page_download_html_and_pdf_and_web_links</code>（验证 <code>/manual</code> 在线页、HTML 与 A4 PDF 附件下载及页面链接）；<br><code>test_mcp_streamable_http_protocol_tools_resources_prompts_and_safety</code>（验证 <code>POST /mcp</code> &amp; <code>/api/mcp</code> 握手、29 个工具安全分级、高危工具无 <code>confirm=true</code> 拦截与放行、资源/模板/Prompt、<code>DELETE /mcp</code>）；<br><code>test_mcp_auth_readonly_custom_prefix_and_stdio_subprocess</code>（验证口令鉴权、<code>--read-only</code>、自定义前缀及真实 <code>stdio</code> 子进程往返）。</td>
               </tr>
               <tr>
-                <td>DeepSeek + Harness AI 助手端到端</td>
-                <td>2 项</td>
-                <td><code>test_ai_harness_config_offline_tools_and_human_approval</code>（验证 5 页前端挂载、API Key 脱敏保存与清空、离线 Harness 触发采样/趋势分析真工具闭环、高危删除取消不删与确认真删）；<br><code>test_ai_harness_deepseek_streaming_react_reasoning_and_auth</code>（验证 Mock DeepSeek R1 流式 <code>reasoning_content</code> + 多轮 <code>tool_calls</code>、高危 schema 剥离 <code>confirm</code> 防绕过拦截、以及开启口令后只读态自动屏蔽写工具）。</td>
+                <td>DeepSeek + Harness AI 助手端到端与并发隔离</td>
+                <td>3 项</td>
+                <td><code>test_ai_harness_config_offline_tools_and_human_approval</code>（验证 5 页前端挂载、API Key 脱敏保存与清空、离线 Harness 触发采样/趋势分析真工具闭环、高危删除取消不删与确认真删）；<br><code>test_ai_harness_deepseek_streaming_react_reasoning_and_auth</code>（验证 Mock DeepSeek R1 流式 <code>reasoning_content</code> + 多轮 <code>tool_calls</code>、高危 schema 剥离 <code>confirm</code> 防绕过拦截、以及开启口令后只读态自动屏蔽写工具）；<br><code>test_ai_harness_50_concurrent_users_steer_cancel_and_isolation</code>（验证 50 个独立 <code>client_id</code> 真并发流式交互零串台、本人合法 <code>steer</code> 注入与 <code>cancel</code> 中止、跨端越权 <code>steer</code>/<code>cancel</code>/高危审批拦截以及活跃任务池归零无泄漏）。</td>
               </tr>
             </tbody>
           </table>
         </div>
 
         <p><strong>常用测试执行命令（推荐使用 Python 3.11 <code>.venv</code>）：</strong></p>
-        <pre><code># 1. 运行全部 40 项端到端回归测试（推荐每次改动后执行）
+        <pre><code># 1. 运行全部 41 项端到端回归测试（推荐每次改动后执行）
 .\.venv\Scripts\python.exe -m pytest -q
 
 # 2. 仅验证 MCP 服务与 DeepSeek AI Harness
@@ -1924,8 +1929,9 @@ python -m samp.mcp --transport stdio --root-dir D:\codex\workspace --mcp-tool-pr
           <table>
             <thead><tr><th>在哪儿用</th><th>怎么按 / 怎么拖</th><th>效果</th></tr></thead>
             <tbody>
-              <tr><td>任意页面</td><td><span class="kbd">Ctrl</span> + <span class="kbd">K</span></td><td>一键呼出或收起全站 DeepSeek + Harness AI 运维助手弹窗。</td></tr>
-              <tr><td>任意页面</td><td><span class="kbd">Esc</span></td><td>依次关掉浮出菜单、当前弹窗、AI 助手弹窗，或收起悬浮侧边栏。</td></tr>
+              <tr><td>任意页面</td><td><span class="kbd">Ctrl</span> + <span class="kbd">K</span></td><td>一键呼出或收起全站 DeepSeek + Harness AI 运维控制台弹窗。</td></tr>
+              <tr><td>AI 控制台弹窗</td><td>拖拽标题栏 / 8 方向边缘与右下握柄</td><td>自由移动悬浮窗位置与调节宽高；停靠态可拖拽左缘调宽、双击恢复默认宽；输入框支持 <span class="kbd">↑</span>/<span class="kbd">↓</span> 翻历史指令。</td></tr>
+              <tr><td>任意页面</td><td><span class="kbd">Esc</span></td><td>依次关掉浮出菜单、当前弹窗、AI 控制台弹窗，或收起悬浮侧边栏。</td></tr>
               <tr><td>历史曲线画布</td><td>鼠标滚轮 / 左键拖动</td><td>以鼠标位置为中心放大缩小时间轴 / 左右拖拽平移。</td></tr>
               <tr><td>历史曲线画布</td><td><span class="kbd">Shift</span> + 左键框选 / 双击</td><td>拉框局部放大异常波段 / 双击画布立刻恢复全景。</td></tr>
               <tr><td>侧边栏右边缘</td><td>左右拖拽 / 双击</td><td>200–360px 间自由调宽 / 双击恢复默认宽度。</td></tr>
@@ -1965,7 +1971,7 @@ python -m samp.mcp --transport stdio --root-dir D:\codex\workspace --mcp-tool-pr
           <li><strong>看图查数与运维够顺手</strong>：跨年拼库查询、同轴/归一化/分轨切换、上下限参考线、时刻快照对比上一刻、流式 CSV 与高清 PNG 导出，再加上在线结果库透视、VACUUM 压缩、孤儿库清理和全局异常亮灯，日常排障基本不用离开浏览器。</li>
           <li><strong>生产治理与安全闭环已齐备</strong>：滚动归档与保留期策略（支持在线热冷备、按天数/容量自动清理、试跑与审计记录）、采样落盘即时阈值越限告警与 HMAC 签名 Webhook 回调、以及可选只读/管理员口令开关（SQLite 持久化会话）均已前后端打通落地，值班公共大屏免登录放手看，敏感写操作自动拦检。</li>
           <li><strong>多节点汇聚、多格式导出与模板化通知全面打通</strong>：新增 <code>/fleet</code> 多节点边缘汇聚中心，并发聚合多台工控机状态、延迟与跨站越限告警并支持远程一键消警；查询页支持 CSV / Excel 多工作表（<code>.xlsx</code>）/ Apache Parquet（<code>.parquet</code>）离线零依赖导出；通知通道在通用 JSON 基础上内置企业微信、钉钉（自动加签）、飞书交互卡片（自动加签）与 SMTP 邮件模板。</li>
-          <li><strong>AI 原生 MCP 服务、DeepSeek Harness 助手与 40 项全量回归测试落地</strong>：内置 <code>samp/mcp_server.py</code>、<code>samp/mcp.py</code> 与 <code>samp/ai_harness.py</code>，同时开放 Streamable HTTP（<code>POST /mcp</code> &amp; <code>/api/mcp</code>）与 Stdio 双传输，将 29 个 <code>samp_*</code> 工具按只读（18）/ 写操作（8）/ 高危写操作（3，强制 <code>confirm=true</code>）清晰分层；全站 5 页统一集成基于 DeepSeek V3/R1 + MCP Agent Harness 的交互式 AI 运维助手弹窗（支持流式思考链、工具轨迹、Human-in-the-Loop 高危审批、离线降级与 UI 联动），并配套 Python 3.11 规范与 <code>tests/test_samp.py</code> 共 40 项端到端 <code>pytest</code> 回归验证。</li>
+          <li><strong>AI 原生 MCP 服务、并发 DeepSeek Harness 控制台与 41 项全量回归测试落地</strong>：内置 <code>samp/mcp_server.py</code>、<code>samp/mcp.py</code> 与 <code>samp/ai_harness.py</code>，同时开放 Streamable HTTP（<code>POST /mcp</code> &amp; <code>/api/mcp</code>）与 Stdio 双传输，将 29 个 <code>samp_*</code> 工具按只读（18）/ 写操作（8）/ 高危写操作（3，强制 <code>confirm=true</code>）清晰分层；全站 5 页统一集成基于 DeepSeek V3/R1 + MCP Agent Harness 的交互式 AI 运维控制台（支持 8 方向自由缩放/右侧停靠调宽、16 套主题同步、历史指令筛选与删除、独立结果直览与分屏、指令排队与 <code>↳ 插入当前</code> 实时 Steer、Human-in-the-Loop 高危审批、离线降级，以及 64 并发线程池与 <code>client_id</code> 三级隔离支撑 ≥50 人独立交互零冲突），并配套 Python 3.11 规范与 <code>tests/test_samp.py</code> 共 41 项端到端 <code>pytest</code> 回归验证。</li>
           <li><strong>离线交付体验完整</strong>：前后端零外网依赖，配套本图文说明书已直接挂在网站顶栏和侧栏里，随时可以下载单文件 HTML 或 A4 PDF 发给业主和运维交接。</li>
         </ul>
 

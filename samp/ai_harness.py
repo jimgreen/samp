@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 import json
 import os
 import re
@@ -125,28 +127,68 @@ def _parse_mcp_tool_output(resp: dict[str, Any]) -> tuple[bool, Any]:
     return (not is_err), result
 
 
-class _HarnessMemory:
-    """线程安全多轮对话记忆与高危操作审批挂起池。"""
+@dataclass
+class _ActiveRun:
+    """单个运行中的 AI Harness 并发任务（严格按 client_id / session_id / run_id 隔离）。"""
 
-    def __init__(self, max_sessions: int = 128, approval_ttl_sec: int = 900) -> None:
+    run_id: str
+    client_id: str
+    session_id: str
+    started_at: float = field(default_factory=time.time)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    steer_lock: threading.Lock = field(default_factory=threading.Lock)
+    steer_queue: list[str] = field(default_factory=list)
+    steers_applied: list[str] = field(default_factory=list)
+
+    def push_steer(self, text: str) -> None:
+        with self.steer_lock:
+            self.steer_queue.append(text)
+
+    def drain_steers(self) -> list[str]:
+        with self.steer_lock:
+            if not self.steer_queue:
+                return []
+            items = list(self.steer_queue)
+            self.steer_queue.clear()
+            self.steers_applied.extend(items)
+            return items
+
+
+def _norm_client_id(client_id: str | None) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "", str(client_id or "").strip())[:64]
+    return cleaned or "default"
+
+
+class _HarnessMemory:
+    """线程安全多用户隔离对话记忆、活跃任务并发池与高危操作审批挂起池（支持 50+ 人独立并发）。"""
+
+    def __init__(self, max_sessions: int = 2048, approval_ttl_sec: int = 900) -> None:
         self._lock = threading.Lock()
         self._max_sessions = max_sessions
         self._approval_ttl = approval_ttl_sec
         self._sessions: dict[str, dict[str, Any]] = {}
         self._approvals: dict[str, dict[str, Any]] = {}
+        self._active_runs: dict[str, _ActiveRun] = {}
 
-    def get_history(self, session_id: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _ns_key(session_id: str, client_id: str = "") -> str:
+        cid = _norm_client_id(client_id)
+        return f"{cid}:{session_id}"
+
+    def get_history(self, session_id: str, client_id: str = "") -> list[dict[str, Any]]:
+        key = self._ns_key(session_id, client_id)
         with self._lock:
-            s = self._sessions.get(session_id)
+            s = self._sessions.get(key)
             if not s:
                 return []
             s["ts"] = time.time()
             return list(s.get("messages") or [])
 
-    def append_turn(self, session_id: str, user_msg: str, assistant_msg: str) -> None:
+    def append_turn(self, session_id: str, user_msg: str, assistant_msg: str, client_id: str = "") -> None:
+        key = self._ns_key(session_id, client_id)
         with self._lock:
             now = time.time()
-            s = self._sessions.setdefault(session_id, {"ts": now, "messages": []})
+            s = self._sessions.setdefault(key, {"ts": now, "messages": []})
             s["ts"] = now
             msgs: list[dict[str, Any]] = s["messages"]
             if user_msg:
@@ -156,17 +198,80 @@ class _HarnessMemory:
             if len(msgs) > 24:
                 s["messages"] = msgs[-24:]
             if len(self._sessions) > self._max_sessions:
-                oldest = sorted(self._sessions.items(), key=lambda kv: kv[1]["ts"])[:16]
+                oldest = sorted(self._sessions.items(), key=lambda kv: kv[1]["ts"])[:32]
                 for k, _ in oldest:
                     self._sessions.pop(k, None)
 
-    def clear_session(self, session_id: str) -> bool:
+    def clear_session(self, session_id: str, client_id: str = "") -> bool:
+        key = self._ns_key(session_id, client_id)
         with self._lock:
-            return self._sessions.pop(session_id, None) is not None
+            removed = self._sessions.pop(key, None) is not None
+            if not removed and not client_id:
+                # 兼容仅传 session_id 的清理调用
+                for k in [k for k in self._sessions if k.endswith(f":{session_id}")]:
+                    self._sessions.pop(k, None)
+                    removed = True
+            return removed
+
+    # ---------- 多人并发活跃任务管理（Steer / Cancel 严格按 client_id 隔离） ----------
+
+    def register_run(self, *, client_id: str, session_id: str, run_id: str = "") -> _ActiveRun:
+        cid = _norm_client_id(client_id)
+        rid = (run_id or "").strip() or f"run_{uuid.uuid4().hex[:12]}"
+        run = _ActiveRun(run_id=rid, client_id=cid, session_id=session_id)
+        with self._lock:
+            self._active_runs[rid] = run
+        return run
+
+    def unregister_run(self, run_id: str) -> None:
+        with self._lock:
+            self._active_runs.pop(run_id, None)
+
+    def _find_client_runs(self, *, client_id: str, run_id: str = "", session_id: str = "") -> list[_ActiveRun]:
+        cid = _norm_client_id(client_id)
+        with self._lock:
+            if run_id:
+                r = self._active_runs.get(run_id)
+                if r and r.client_id == cid:
+                    return [r]
+                return []
+            matched = [r for r in self._active_runs.values() if r.client_id == cid and (not session_id or r.session_id == session_id)]
+            matched.sort(key=lambda x: x.started_at, reverse=True)
+            return matched
+
+    def steer_run(self, text: str, *, client_id: str, run_id: str = "", session_id: str = "") -> dict[str, Any]:
+        clean = str(text or "").strip()
+        if not clean:
+            return {"ok": False, "injected": False, "error": "补充指令不能为空"}
+        runs = self._find_client_runs(client_id=client_id, run_id=run_id, session_id=session_id)
+        if not runs:
+            return {"ok": True, "injected": False, "reason": "no_active_run"}
+        target = runs[0]
+        target.push_steer(clean)
+        return {"ok": True, "injected": True, "run_id": target.run_id, "session_id": target.session_id, "text": clean}
+
+    def cancel_run(self, *, client_id: str, run_id: str = "", session_id: str = "") -> dict[str, Any]:
+        runs = self._find_client_runs(client_id=client_id, run_id=run_id, session_id=session_id)
+        cancelled: list[str] = []
+        for r in runs:
+            r.cancel_event.set()
+            cancelled.append(r.run_id)
+        return {"ok": True, "cancelled_run_ids": cancelled, "count": len(cancelled)}
+
+    def concurrency_stats(self) -> dict[str, int]:
+        with self._lock:
+            runs = list(self._active_runs.values())
+            clients = {r.client_id for r in runs}
+            return {
+                "active_runs": len(runs),
+                "active_clients": len(clients),
+                "sessions_cached": len(self._sessions),
+            }
 
     def create_approval(
         self,
         *,
+        client_id: str,
         session_id: str,
         tool_name: str,
         risk_level: str,
@@ -176,6 +281,7 @@ class _HarnessMemory:
         aid = f"apr_{uuid.uuid4().hex[:12]}"
         item = {
             "approval_id": aid,
+            "client_id": _norm_client_id(client_id),
             "session_id": session_id,
             "tool_name": tool_name,
             "risk_level": risk_level,
@@ -193,23 +299,34 @@ class _HarnessMemory:
             self._approvals[aid] = item
         return {k: v for k, v in item.items() if k != "arguments"}
 
-    def pop_approval(self, approval_id: str) -> dict[str, Any] | None:
+    def pop_approval(self, approval_id: str, *, client_id: str = "") -> dict[str, Any] | None:
         with self._lock:
-            item = self._approvals.pop(approval_id, None)
+            item = self._approvals.get(approval_id)
             if not item:
                 return None
             if time.time() - item["created_at"] > self._approval_ttl:
+                self._approvals.pop(approval_id, None)
                 return None
-            return item
+            if client_id and item.get("client_id") and item["client_id"] != _norm_client_id(client_id):
+                return None
+            return self._approvals.pop(approval_id, None)
 
 
 class SampAiHarness:
-    """绑定到单个 SAMP 应用实例的 DeepSeek + MCP Agent Harness。"""
+    """绑定到单个 SAMP 应用实例的多人并发 DeepSeek + MCP Agent Harness。"""
 
     def __init__(self, mcp_server: SampMcpServer, runtime_store: RuntimeStore) -> None:
         self.mcp = mcp_server
         self.runtime_store = runtime_store
         self.memory = _HarnessMemory()
+        self.max_concurrency = max(64, int(os.environ.get("SAMP_AI_MAX_CONCURRENCY", "64")))
+        self.executor = ThreadPoolExecutor(max_workers=self.max_concurrency, thread_name_prefix="samp-ai")
+
+    def shutdown(self) -> None:
+        try:
+            self.executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
 
     # ===================== 配置读取、保存与连通测试 =====================
 
@@ -323,6 +440,7 @@ class SampAiHarness:
         else:
             mode = "offline_harness"
         summary = self.mcp.tool_summary()
+        cstats = self.memory.concurrency_stats()
         return {
             "ok": True,
             "mode": mode,
@@ -338,6 +456,8 @@ class SampAiHarness:
             "read_only_count": len(summary["read_only"]),
             "write_count": len(summary["write"]),
             "destructive_count": len(summary["destructive"]),
+            "max_concurrency": self.max_concurrency,
+            **cstats,
         }
 
     def test_connection(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -447,6 +567,7 @@ class SampAiHarness:
         arguments: dict[str, Any],
         *,
         session_id: str,
+        client_id: str = "default",
         allow_write: bool,
         approved: bool = False,
     ) -> tuple[str, dict[str, Any]]:
@@ -466,6 +587,7 @@ class SampAiHarness:
             call_args.pop("confirm", None)
             summary = f"{tool_name}({json.dumps(_mask_secrets(call_args), ensure_ascii=False)})"
             apr = self.memory.create_approval(
+                client_id=client_id,
                 session_id=session_id,
                 tool_name=tool_name,
                 risk_level=risk_level,
@@ -494,20 +616,30 @@ class SampAiHarness:
         err_msg = payload.get("error") if isinstance(payload, dict) else str(payload)
         return "error", {"error": str(err_msg or "执行失败"), "elapsed_ms": elapsed_ms, "risk_level": risk_level, "is_write": is_write}
 
-    def resolve_approval(self, approval_id: str, *, approved: bool, allow_write: bool, session_id: str = "") -> dict[str, Any]:
-        apr = self.memory.pop_approval(approval_id)
+    def resolve_approval(
+        self,
+        approval_id: str,
+        *,
+        approved: bool,
+        allow_write: bool,
+        session_id: str = "",
+        client_id: str = "",
+    ) -> dict[str, Any]:
+        apr = self.memory.pop_approval(approval_id, client_id=client_id)
         if not apr:
-            return {"ok": False, "error": "该审批单不存在或已过期，请重新发起指令。"}
+            return {"ok": False, "error": "该审批单不存在、不属于当前终端或已过期，请重新发起指令。"}
         sid = session_id or apr["session_id"]
+        cid = client_id or apr.get("client_id") or "default"
         if not approved:
             msg = f"已取消高危操作 `{apr['tool_name']}`，未产生任何变更。"
-            self.memory.append_turn(sid, "", msg)
+            self.memory.append_turn(sid, "", msg, client_id=cid)
             return {"ok": True, "approved": False, "tool_name": apr["tool_name"], "reply": msg, "actions": [], "mutated": False}
 
         st, payload = self._execute_tool(
             apr["tool_name"],
             apr["arguments"],
             session_id=sid,
+            client_id=cid,
             allow_write=allow_write,
             approved=True,
         )
@@ -515,7 +647,7 @@ class SampAiHarness:
             res = payload["result"]
             actions = self._extract_ui_actions(apr["tool_name"], apr["arguments"], res)
             msg = f"已确认并执行 `{apr['tool_name']}`（耗时 {payload.get('elapsed_ms', 0)}ms）。\n结果：{_summarize_json(res, 260)}"
-            self.memory.append_turn(sid, "", msg)
+            self.memory.append_turn(sid, "", msg, client_id=cid)
             return {
                 "ok": True,
                 "approved": True,
@@ -527,6 +659,12 @@ class SampAiHarness:
             }
         err_msg = str(payload.get("error") or "执行失败")
         return {"ok": False, "approved": True, "tool_name": apr["tool_name"], "error": err_msg, "reply": f"执行失败：{err_msg}", "actions": [], "mutated": False}
+
+    def steer_run(self, text: str, *, client_id: str, run_id: str = "", session_id: str = "") -> dict[str, Any]:
+        return self.memory.steer_run(text, client_id=client_id, run_id=run_id, session_id=session_id)
+
+    def cancel_run(self, *, client_id: str, run_id: str = "", session_id: str = "") -> dict[str, Any]:
+        return self.memory.cancel_run(client_id=client_id, run_id=run_id, session_id=session_id)
 
     # ===================== UI 联动动作提取 =====================
 
@@ -619,8 +757,9 @@ class SampAiHarness:
         temperature: float,
         max_tokens: int,
         timeout_sec: float,
+        cancel_event: threading.Event | None = None,
     ) -> Iterator[tuple[str, Any]]:
-        """发起单轮 DeepSeek / OpenAI 兼容流式请求（纯标准库 urllib，零额外依赖）。"""
+        """发起单轮 DeepSeek / OpenAI 兼容流式请求（纯标准库 urllib，零额外依赖，支持中途立即中止）。"""
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
@@ -660,6 +799,9 @@ class SampAiHarness:
 
         with resp:
             for raw_bytes in resp:
+                if cancel_event is not None and cancel_event.is_set():
+                    yield ("cancelled", {})
+                    return
                 line = raw_bytes.decode("utf-8", errors="replace").strip()
                 if not line or not line.startswith("data:"):
                     continue
@@ -728,6 +870,8 @@ class SampAiHarness:
         prompt: str,
         context: dict[str, Any],
         session_id: str,
+        client_id: str = "default",
+        active_run: _ActiveRun | None = None,
         allow_write: bool,
         fallback_reason: str = "",
     ) -> Iterator[tuple[str, dict[str, Any]]]:
@@ -755,10 +899,22 @@ class SampAiHarness:
             return None
 
         def _finish(reply: str, pending_approval: dict[str, Any] | None = None) -> Iterator[tuple[str, dict[str, Any]]]:
+            if active_run is not None:
+                if active_run.cancel_event.is_set():
+                    yield ("cancelled", {"run_id": active_run.run_id, "session_id": session_id, "client_id": client_id, "message": "已中止当前指令"})
+                    return
+                new_steers = active_run.drain_steers()
+                for st_txt in new_steers:
+                    yield ("steer_applied", {"run_id": active_run.run_id, "text": st_txt})
+                if active_run.steers_applied:
+                    reply += "\n\n**已附带补充/修正指令**：" + "；".join(f"`{s}`" for s in active_run.steers_applied)
             if fallback_reason:
                 reply = f"> 外部模型暂不可用（`{fallback_reason[:120]}`），已自动切换本地 Harness 完成执行。\n\n{reply}"
-            self.memory.append_turn(session_id, text, reply)
+            self.memory.append_turn(session_id, text, reply, client_id=client_id)
             for i in range(0, len(reply), 48):
+                if active_run is not None and active_run.cancel_event.is_set():
+                    yield ("cancelled", {"run_id": active_run.run_id, "session_id": session_id, "client_id": client_id, "message": "已中止当前指令"})
+                    return
                 yield ("delta", {"text": reply[i : i + 48]})
             dedup: list[dict[str, Any]] = []
             seen: set[str] = set()
@@ -771,6 +927,8 @@ class SampAiHarness:
                 "done",
                 {
                     "ok": True,
+                    "run_id": active_run.run_id if active_run else "",
+                    "client_id": client_id,
                     "session_id": session_id,
                     "mode": "offline_harness",
                     "model": "offline-samp-harness",
@@ -779,6 +937,7 @@ class SampAiHarness:
                     "actions": dedup,
                     "suggested_prompts": suggested[:4],
                     "pending_approval": pending_approval,
+                    "steers": list(active_run.steers_applied) if active_run else [],
                     "mutated": mutated,
                 },
             )
@@ -791,7 +950,7 @@ class SampAiHarness:
                 return
             tname, ev = call_step("delete_definition", {"samp_id": sid})
             yield ("tool_start", ev)
-            st, pl = self._execute_tool(tname, {"samp_id": sid}, session_id=session_id, allow_write=allow_write)
+            st, pl = self._execute_tool(tname, {"samp_id": sid}, session_id=session_id, client_id=client_id, allow_write=allow_write)
             if st == "approval_required":
                 yield ("approval_required", pl)
                 tool_trace.append({"tool": tname, "risk_level": "destructive", "status": "pending_approval", "summary": "等待人工二次确认"})
@@ -1136,9 +1295,12 @@ class SampAiHarness:
         context: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
         session_id: str = "",
+        client_id: str = "",
+        run_id: str = "",
         allow_write: bool = True,
     ) -> Iterator[tuple[str, dict[str, Any]]]:
-        """DeepSeek + MCP Agent Harness 统一流式生成器。"""
+        """DeepSeek + MCP Agent Harness 多人并发隔离流式生成器（支持实时 Steer 与 Cancel）。"""
+        cid = _norm_client_id(client_id)
         sid = (session_id or "").strip() or f"s_{uuid.uuid4().hex[:10]}"
         ctx = dict(context or {})
         cfg = self.get_config(mask_key=False)
@@ -1152,194 +1314,246 @@ class SampAiHarness:
         timeout_sec = float(cfg["timeout_sec"])
         effective_write = bool(allow_write) and (not self.mcp.read_only)
 
-        live_llm = provider != "offline" and bool(api_url) and (bool(api_key) or provider == "ollama")
-        if not live_llm:
-            yield from self._run_offline_harness(
-                prompt=prompt,
-                context=ctx,
-                session_id=sid,
-                allow_write=effective_write,
-            )
-            return
+        active_run = self.memory.register_run(client_id=cid, session_id=sid, run_id=run_id)
+        yield ("run_started", {"run_id": active_run.run_id, "client_id": cid, "session_id": sid})
 
         try:
-            _validate_api_url(api_url, provider=provider)
-        except Exception as exc:
-            yield ("error", {"error": f"AI 接口地址无效：{exc}"})
-            return
-
-        mode_name = "deepseek_harness" if "deepseek" in (provider + model).lower() else "llm_harness"
-        yield ("status", {"stage": "thinking", "message": f"正在连接 {model}（Agent Harness）…"})
-
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._build_system_prompt(ctx, cfg, allow_write=effective_write)}
-        ]
-        saved_hist = self.memory.get_history(sid)
-        if saved_hist:
-            messages.extend(saved_hist[-12:])
-        elif history:
-            for h in history[-6:]:
-                if isinstance(h, dict) and h.get("role") in ("user", "assistant") and h.get("content"):
-                    messages.append({"role": h["role"], "content": str(h["content"])})
-        messages.append({"role": "user", "content": prompt})
-
-        tools = self._openai_tools(allow_write=effective_write)
-        tool_trace: list[dict[str, Any]] = []
-        ui_actions: list[dict[str, Any]] = []
-        all_reasoning: list[str] = []
-        final_reply = ""
-        pending_approval: dict[str, Any] | None = None
-        mutated = False
-
-        for step_idx in range(1, max_steps + 1):
-            turn_content = ""
-            turn_reasoning = ""
-            turn_tool_calls: list[dict[str, Any]] = []
-            try:
-                for ev_type, ev_val in self._stream_llm_round(
-                    api_url=api_url,
-                    api_key=api_key,
-                    model=model,
-                    messages=messages,
-                    tools=tools,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    timeout_sec=timeout_sec,
-                ):
-                    if ev_type == "reasoning":
-                        yield ("reasoning", {"text": ev_val})
-                    elif ev_type == "delta":
-                        yield ("delta", {"text": ev_val})
-                    elif ev_type == "turn_end":
-                        turn_content = ev_val["content"]
-                        turn_reasoning = ev_val["reasoning"]
-                        turn_tool_calls = ev_val["tool_calls"]
-            except Exception as exc:
-                if step_idx == 1:
-                    yield ("status", {"stage": "fallback", "message": f"{model} 调用异常，自动降级至本地 Harness…"})
-                    yield from self._run_offline_harness(
-                        prompt=prompt,
-                        context=ctx,
-                        session_id=sid,
-                        allow_write=effective_write,
-                        fallback_reason=str(exc),
-                    )
-                    return
-                yield ("error", {"error": f"{model} 请求失败：{exc}"})
+            live_llm = provider != "offline" and bool(api_url) and (bool(api_key) or provider == "ollama")
+            if not live_llm:
+                yield from self._run_offline_harness(
+                    prompt=prompt,
+                    context=ctx,
+                    session_id=sid,
+                    client_id=cid,
+                    active_run=active_run,
+                    allow_write=effective_write,
+                )
                 return
 
-            if turn_reasoning:
-                all_reasoning.append(turn_reasoning)
+            try:
+                _validate_api_url(api_url, provider=provider)
+            except Exception as exc:
+                yield ("error", {"error": f"AI 接口地址无效：{exc}"})
+                return
 
-            if not turn_tool_calls:
-                final_reply = turn_content or "已完成。"
-                break
+            mode_name = "deepseek_harness" if "deepseek" in (provider + model).lower() else "llm_harness"
+            yield ("status", {"stage": "thinking", "message": f"正在连接 {model}（Agent Harness）…"})
 
-            assistant_msg: dict[str, Any] = {
-                "role": "assistant",
-                "content": turn_content or "",
-                "tool_calls": turn_tool_calls,
-            }
-            if turn_reasoning and ("reasoner" in model.lower() or "r1" in model.lower()):
-                assistant_msg["reasoning_content"] = turn_reasoning
-            messages.append(assistant_msg)
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": self._build_system_prompt(ctx, cfg, allow_write=effective_write)}
+            ]
+            saved_hist = self.memory.get_history(sid, client_id=cid)
+            if saved_hist:
+                messages.extend(saved_hist[-12:])
+            elif history:
+                for h in history[-6:]:
+                    if isinstance(h, dict) and h.get("role") in ("user", "assistant") and h.get("content"):
+                        messages.append({"role": h["role"], "content": str(h["content"])})
+            messages.append({"role": "user", "content": prompt})
 
-            for tc in turn_tool_calls:
-                tname = tc["function"]["name"]
-                raw_arg_s = tc["function"].get("arguments") or "{}"
+            tools = self._openai_tools(allow_write=effective_write)
+            tool_trace: list[dict[str, Any]] = []
+            ui_actions: list[dict[str, Any]] = []
+            all_reasoning: list[str] = []
+            final_reply = ""
+            pending_approval: dict[str, Any] | None = None
+            mutated = False
+
+            def _apply_pending_steers() -> list[str]:
+                new_steers = active_run.drain_steers()
+                for st_txt in new_steers:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": f"【用户执行中实时补充/修正指令】：{st_txt}\n请结合此前已获取的数据优先按本补充指令调整并落实最终输出。",
+                        }
+                    )
+                return new_steers
+
+            for step_idx in range(1, max_steps + 1):
+                if active_run.cancel_event.is_set():
+                    yield ("cancelled", {"run_id": active_run.run_id, "client_id": cid, "session_id": sid, "message": "已中止当前指令"})
+                    return
+
+                for st_txt in _apply_pending_steers():
+                    yield ("steer_applied", {"run_id": active_run.run_id, "text": st_txt})
+
+                turn_content = ""
+                turn_reasoning = ""
+                turn_tool_calls: list[dict[str, Any]] = []
+                was_cancelled = False
                 try:
-                    targs = json.loads(raw_arg_s) if isinstance(raw_arg_s, str) else dict(raw_arg_s)
-                except Exception:
-                    targs = {}
-                meta = self._tool_meta(tname) or {}
-                risk = str((meta.get("annotations") or {}).get("riskLevel") or "read_only")
+                    for ev_type, ev_val in self._stream_llm_round(
+                        api_url=api_url,
+                        api_key=api_key,
+                        model=model,
+                        messages=messages,
+                        tools=tools,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        timeout_sec=timeout_sec,
+                        cancel_event=active_run.cancel_event,
+                    ):
+                        if ev_type == "cancelled":
+                            was_cancelled = True
+                            break
+                        if ev_type == "reasoning":
+                            yield ("reasoning", {"text": ev_val})
+                        elif ev_type == "delta":
+                            yield ("delta", {"text": ev_val})
+                        elif ev_type == "turn_end":
+                            turn_content = ev_val["content"]
+                            turn_reasoning = ev_val["reasoning"]
+                            turn_tool_calls = ev_val["tool_calls"]
+                except Exception as exc:
+                    if step_idx == 1:
+                        yield ("status", {"stage": "fallback", "message": f"{model} 调用异常，自动降级至本地 Harness…"})
+                        yield from self._run_offline_harness(
+                            prompt=prompt,
+                            context=ctx,
+                            session_id=sid,
+                            client_id=cid,
+                            active_run=active_run,
+                            allow_write=effective_write,
+                            fallback_reason=str(exc),
+                        )
+                        return
+                    yield ("error", {"error": f"{model} 请求失败：{exc}"})
+                    return
 
-                yield ("status", {"stage": "tool", "message": f"第 {step_idx} 步：执行 `{tname}`…"})
-                yield ("tool_start", {"tool": tname, "risk_level": risk, "arguments": _mask_secrets(targs)})
+                if was_cancelled or active_run.cancel_event.is_set():
+                    yield ("cancelled", {"run_id": active_run.run_id, "client_id": cid, "session_id": sid, "message": "已中止当前指令"})
+                    return
 
-                st, payload = self._execute_tool(
-                    tname,
-                    targs,
-                    session_id=sid,
-                    allow_write=effective_write,
-                    approved=False,
-                )
-                if st == "approval_required":
-                    pending_approval = payload
-                    yield ("approval_required", payload)
-                    tool_trace.append({"tool": tname, "risk_level": risk, "status": "pending_approval", "summary": "等待人工二次确认"})
-                    final_reply = f"操作 `{tname}` 属于高危变更，已暂停并生成确认单，请在下方点击「确认执行」或「取消」。"
-                    yield ("delta", {"text": final_reply})
+                if turn_reasoning:
+                    all_reasoning.append(turn_reasoning)
+
+                if not turn_tool_calls:
+                    # 如果模型刚结束本轮回答时恰好有新的实时补充指令到达，再进一轮落实补充指令
+                    extra_steers = _apply_pending_steers()
+                    if extra_steers and step_idx < max_steps:
+                        messages.insert(-len(extra_steers), {"role": "assistant", "content": turn_content or ""})
+                        for st_txt in extra_steers:
+                            yield ("steer_applied", {"run_id": active_run.run_id, "text": st_txt})
+                        yield ("delta", {"text": "\n\n---\n\n"})
+                        continue
+                    final_reply = turn_content or "已完成。"
                     break
 
-                if st == "ok":
-                    res = payload["result"]
-                    if payload.get("is_write"):
-                        mutated = True
-                    ui_actions.extend(self._extract_ui_actions(tname, targs, res))
-                    trace_item = {
-                        "tool": tname,
-                        "risk_level": risk,
-                        "status": "ok",
-                        "elapsed_ms": payload.get("elapsed_ms", 0),
-                        "summary": _summarize_json(res, 220),
-                    }
-                    tool_trace.append(trace_item)
-                    yield ("tool_result", trace_item)
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc["id"],
-                            "content": _summarize_json(res, 3600),
-                        }
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": turn_content or "",
+                    "tool_calls": turn_tool_calls,
+                }
+                if turn_reasoning and ("reasoner" in model.lower() or "r1" in model.lower()):
+                    assistant_msg["reasoning_content"] = turn_reasoning
+                messages.append(assistant_msg)
+
+                for tc in turn_tool_calls:
+                    if active_run.cancel_event.is_set():
+                        yield ("cancelled", {"run_id": active_run.run_id, "client_id": cid, "session_id": sid, "message": "已中止当前指令"})
+                        return
+                    tname = tc["function"]["name"]
+                    raw_arg_s = tc["function"].get("arguments") or "{}"
+                    try:
+                        targs = json.loads(raw_arg_s) if isinstance(raw_arg_s, str) else dict(raw_arg_s)
+                    except Exception:
+                        targs = {}
+                    meta = self._tool_meta(tname) or {}
+                    risk = str((meta.get("annotations") or {}).get("riskLevel") or "read_only")
+
+                    yield ("status", {"stage": "tool", "message": f"第 {step_idx} 步：执行 `{tname}`…"})
+                    yield ("tool_start", {"tool": tname, "risk_level": risk, "arguments": _mask_secrets(targs)})
+
+                    st, payload = self._execute_tool(
+                        tname,
+                        targs,
+                        session_id=sid,
+                        client_id=cid,
+                        allow_write=effective_write,
+                        approved=False,
                     )
-                else:
-                    err_s = str(payload.get("error") or "执行失败")
-                    trace_item = {
-                        "tool": tname,
-                        "risk_level": risk,
-                        "status": "error",
-                        "elapsed_ms": payload.get("elapsed_ms", 0),
-                        "summary": err_s,
-                    }
-                    tool_trace.append(trace_item)
-                    yield ("tool_result", trace_item)
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc["id"],
-                            "content": json.dumps({"error": err_s}, ensure_ascii=False),
+                    if st == "approval_required":
+                        pending_approval = payload
+                        yield ("approval_required", payload)
+                        tool_trace.append({"tool": tname, "risk_level": risk, "status": "pending_approval", "summary": "等待人工二次确认"})
+                        final_reply = f"操作 `{tname}` 属于高危变更，已暂停并生成确认单，请在下方点击「确认执行」或「取消」。"
+                        yield ("delta", {"text": final_reply})
+                        break
+
+                    if st == "ok":
+                        res = payload["result"]
+                        if payload.get("is_write"):
+                            mutated = True
+                        ui_actions.extend(self._extract_ui_actions(tname, targs, res))
+                        trace_item = {
+                            "tool": tname,
+                            "risk_level": risk,
+                            "status": "ok",
+                            "elapsed_ms": payload.get("elapsed_ms", 0),
+                            "summary": _summarize_json(res, 220),
                         }
-                    )
+                        tool_trace.append(trace_item)
+                        yield ("tool_result", trace_item)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": _summarize_json(res, 3600),
+                            }
+                        )
+                    else:
+                        err_s = str(payload.get("error") or "执行失败")
+                        trace_item = {
+                            "tool": tname,
+                            "risk_level": risk,
+                            "status": "error",
+                            "elapsed_ms": payload.get("elapsed_ms", 0),
+                            "summary": err_s,
+                        }
+                        tool_trace.append(trace_item)
+                        yield ("tool_result", trace_item)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": json.dumps({"error": err_s}, ensure_ascii=False),
+                            }
+                        )
 
-            if pending_approval is not None:
-                break
-        else:
-            if not final_reply:
-                final_reply = "已达到单轮最大工具执行步数上限，请查看上方工具执行轨迹或继续追问。"
-                yield ("delta", {"text": final_reply})
+                if pending_approval is not None:
+                    break
+            else:
+                if not final_reply:
+                    final_reply = "已达到单轮最大工具执行步数上限，请查看上方工具执行轨迹或继续追问。"
+                    yield ("delta", {"text": final_reply})
 
-        self.memory.append_turn(sid, prompt, final_reply)
-        dedup_actions: list[dict[str, Any]] = []
-        seen_act: set[str] = set()
-        for a in ui_actions:
-            key = f"{a.get('type')}:{a.get('url') or a.get('label')}"
-            if key not in seen_act:
-                seen_act.add(key)
-                dedup_actions.append(a)
+            self.memory.append_turn(sid, prompt, final_reply, client_id=cid)
+            dedup_actions: list[dict[str, Any]] = []
+            seen_act: set[str] = set()
+            for a in ui_actions:
+                key = f"{a.get('type')}:{a.get('url') or a.get('label')}"
+                if key not in seen_act:
+                    seen_act.add(key)
+                    dedup_actions.append(a)
 
-        yield (
-            "done",
-            {
-                "ok": True,
-                "session_id": sid,
-                "mode": mode_name,
-                "model": model,
-                "reply": final_reply,
-                "reasoning": "\n".join(all_reasoning),
-                "tool_trace": tool_trace,
-                "actions": dedup_actions,
-                "pending_approval": pending_approval,
-                "mutated": mutated,
-            },
-        )
+            yield (
+                "done",
+                {
+                    "ok": True,
+                    "run_id": active_run.run_id,
+                    "client_id": cid,
+                    "session_id": sid,
+                    "mode": mode_name,
+                    "model": model,
+                    "reply": final_reply,
+                    "reasoning": "\n".join(all_reasoning),
+                    "tool_trace": tool_trace,
+                    "actions": dedup_actions,
+                    "pending_approval": pending_approval,
+                    "steers": list(active_run.steers_applied),
+                    "mutated": mutated,
+                },
+            )
+        finally:
+            self.memory.unregister_run(active_run.run_id)
