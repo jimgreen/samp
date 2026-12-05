@@ -26,7 +26,22 @@ _CLAUSE_CMP = re.compile(
 )
 _RESULT_KEYS = {"sample_time", "row_key"}
 _ALLOWED_AGGS = {"raw", "avg", "min", "max", "last"}
-_SKIP_SCAN_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".playwright-cli", "tmp_results"}
+_SKIP_SCAN_DIRS = {
+    ".git",
+    ".svn",
+    ".hg",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".playwright-cli",
+    "tmp_results",
+    "dist",
+    "build",
+}
+_EXACT_COUNT_DEFAULT_MAX_MB = 64
 _SOURCE_DB_SUFFIXES = {".db", ".sqlite3", ".sqlite"}
 ROOT_DIR = Path(os.getenv("SAMP_ROOT_DIR", r"D:\codex\workspace"))
 SQLITE_DIR = Path(os.getenv("SAMP_SQLITE_DIR", str(ROOT_DIR / "samp")))
@@ -203,13 +218,20 @@ class Store:
         self._schema_cache_lock = threading.Lock()
         self._synced_result_schemas: dict[tuple[str, str], dict[str, str]] = {}
         self._meta_cache_lock = threading.Lock()
-        self._result_meta_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+        self._result_meta_locks: dict[str, threading.Lock] = {}
+        self._result_meta_cache: dict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
         self._result_list_cache: tuple[float, tuple[Any, ...], list[dict[str, Any]]] | None = None
-        self._result_list_ttl_seconds = 3.0
+        self._result_list_ttl_seconds = 5.0
+        try:
+            exact_mb = max(1, int(os.getenv("SAMP_EXACT_COUNT_MAX_MB", str(_EXACT_COUNT_DEFAULT_MAX_MB))))
+        except ValueError:
+            exact_mb = _EXACT_COUNT_DEFAULT_MAX_MB
+        self._exact_count_max_bytes = exact_mb * 1024 * 1024
         self._scan_cache_lock = threading.Lock()
         self._dir_cache: tuple[float, list[str]] | None = None
         self._source_db_cache: tuple[float, list[str]] | None = None
-        self._scan_ttl_seconds = 10.0
+        self._raw_db_files_cache: tuple[float, list[Path]] | None = None
+        self._scan_ttl_seconds = 30.0
 
         self.initialize()
         self._sync_existing_results()
@@ -1033,40 +1055,65 @@ class Store:
         ]
         return {"version": 3, "exported_at": int(time.time()), "count": len(items), "items": items}
 
+    def _scan_root_single_pass(self, max_depth: int = 6) -> tuple[list[str], list[Path]]:
+        """使用 os.scandir() 单趟遍历 root_dir，同时收集全部子目录与候选源库文件（比 Path.iterdir 快数倍）。"""
+        dirs: list[str] = ["."]
+        seen_dirs = {"."}
+        db_files: list[Path] = []
+        root = self.root_dir
+        if not root.exists() or not root.is_dir():
+            return dirs, db_files
+        root_str = str(root)
+        root_prefix_len = len(root_str.rstrip("\\/")) + 1
+        stack: list[tuple[str, int]] = [(root_str, 0)]
+        while stack:
+            cur_path, depth = stack.pop()
+            try:
+                with os.scandir(cur_path) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            entries.sort(key=lambda e: e.name.lower())
+            sub_dirs: list[tuple[str, int]] = []
+            for entry in entries:
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    if name in _SKIP_SCAN_DIRS:
+                        continue
+                    rel = entry.path[root_prefix_len:].replace("\\", "/")
+                    if rel and rel not in seen_dirs:
+                        seen_dirs.add(rel)
+                        dirs.append(rel)
+                    if depth + 1 < max_depth:
+                        sub_dirs.append((entry.path, depth + 1))
+                else:
+                    dot = name.rfind(".")
+                    if dot > 0 and name[dot:].lower() in _SOURCE_DB_SUFFIXES:
+                        db_files.append(Path(entry.path))
+            # 倒序压栈保持与递归一致的字母序
+            for sub in reversed(sub_dirs):
+                stack.append(sub)
+        return dirs, db_files
+
     def list_directories(self, max_depth: int = 6, refresh: bool = False) -> list[str]:
-        """扫描 root_dir 下所有多级目录（相对路径，含根目录 '.'），带 10s 内存 TTL 缓存。"""
+        """扫描 root_dir 下所有多级目录（相对路径，含根目录 '.'），与源库扫描共享 30s TTL 单趟缓存。"""
         now = time.monotonic()
-        if not refresh:
+        if not refresh and max_depth == 6:
             with self._scan_cache_lock:
                 if self._dir_cache is not None and (now - self._dir_cache[0]) < self._scan_ttl_seconds:
                     return list(self._dir_cache[1])
-        dirs: list[str] = ["."]
-        seen = {"."}
-
-        def walk(current: Path, depth: int) -> None:
-            if depth >= max_depth:
-                return
-            try:
-                children = sorted(
-                    (p for p in current.iterdir() if p.is_dir()),
-                    key=lambda p: p.name.lower(),
-                )
-            except OSError:
-                return
-            for entry in children:
-                name = entry.name
-                if name.startswith(".") or name in _SKIP_SCAN_DIRS:
-                    continue
-                rel = self.to_relative_path(entry)
-                if rel not in seen:
-                    seen.add(rel)
-                    dirs.append(rel)
-                walk(entry, depth + 1)
-
-        if self.root_dir.exists() and self.root_dir.is_dir():
-            walk(self.root_dir, 0)
-        with self._scan_cache_lock:
-            self._dir_cache = (time.monotonic(), list(dirs))
+        dirs, db_files = self._scan_root_single_pass(max_depth=max_depth)
+        if max_depth == 6:
+            ts = time.monotonic()
+            with self._scan_cache_lock:
+                self._dir_cache = (ts, list(dirs))
+                self._raw_db_files_cache = (ts, list(db_files))
         return dirs
 
     def list_target_dirs(self, refresh: bool = False) -> list[str]:
@@ -1186,32 +1233,44 @@ class Store:
         return self._validate_source_path(target)
 
     def _iter_db_files(self, base_dir: Path, max_depth: int = 6) -> Iterator[Path]:
-        """在指定目录下按有限深度递归扫描 SQLite 源库文件（.db/.sqlite3/.sqlite），跳过缓存与版本库目录。"""
+        """使用 os.scandir() 在指定目录下按有限深度递归扫描 SQLite 源库文件（.db/.sqlite3/.sqlite）。"""
         if not base_dir.exists() or not base_dir.is_dir():
             return
-        stack: list[tuple[Path, int]] = [(base_dir, 0)]
+        stack: list[tuple[str, int]] = [(str(base_dir), 0)]
         while stack:
             current, depth = stack.pop()
             try:
-                entries = sorted(current.iterdir(), key=lambda p: p.name.lower())
+                with os.scandir(current) as it:
+                    entries = list(it)
             except OSError:
                 continue
+            entries.sort(key=lambda e: e.name.lower())
             for entry in entries:
-                if entry.is_file() and not entry.name.startswith(".") and entry.suffix.lower() in _SOURCE_DB_SUFFIXES:
-                    yield entry
-                elif entry.is_dir() and depth < max_depth:
-                    name = entry.name
-                    if name.startswith(".") or name in _SKIP_SCAN_DIRS:
-                        continue
-                    stack.append((entry, depth + 1))
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    if depth < max_depth and name not in _SKIP_SCAN_DIRS:
+                        stack.append((entry.path, depth + 1))
+                else:
+                    dot = name.rfind(".")
+                    if dot > 0 and name[dot:].lower() in _SOURCE_DB_SUFFIXES:
+                        yield Path(entry.path)
 
     def list_source_databases(self, refresh: bool = False) -> list[str]:
-        """扫描 root_dir 及允许目录下的可用源 SQLite 文件，统一返回相对路径，带 10s TTL 缓存。"""
+        """扫描 root_dir 及允许目录下的可用源 SQLite 文件，统一返回相对路径，与目录扫描共享 30s TTL 缓存。"""
         now = time.monotonic()
+        cached_raw_dbs: list[Path] | None = None
         if not refresh:
             with self._scan_cache_lock:
                 if self._source_db_cache is not None and (now - self._source_db_cache[0]) < self._scan_ttl_seconds:
                     return list(self._source_db_cache[1])
+                if self._raw_db_files_cache is not None and (now - self._raw_db_files_cache[0]) < self._scan_ttl_seconds:
+                    cached_raw_dbs = list(self._raw_db_files_cache[1])
         candidates: list[str] = []
         seen: set[str] = set()
         def_path = Path(self.definition_db).expanduser().resolve()
@@ -1238,15 +1297,32 @@ class Store:
             seen.add(norm)
             candidates.append(self.to_relative_path(resolved))
 
-        # 优先收集磁盘上真实存在的 .db 文件（深度最深 6 层），再保底纳入默认源库与已引用源库
-        scan_roots = [self.root_dir, self.result_dir, Path(self.default_source_db).parent, *self._allowed_source_dirs()]
-        scanned_roots: set[str] = set()
-        for directory in scan_roots:
-            dir_norm = os.path.normcase(str(directory.expanduser().resolve()))
+        # 优先复用单趟扫描缓存（同时回填 _dir_cache，避免 list_directories + list_source_databases 双重扫盘）
+        root_norm = os.path.normcase(str(self.root_dir))
+        if cached_raw_dbs is None:
+            dirs, cached_raw_dbs = self._scan_root_single_pass(max_depth=6)
+            ts = time.monotonic()
+            with self._scan_cache_lock:
+                self._dir_cache = (ts, list(dirs))
+                self._raw_db_files_cache = (ts, list(cached_raw_dbs))
+        for db_file in cached_raw_dbs:
+            add_path(db_file)
+
+        # 仅当结果目录/默认源库父目录/允许源目录位于 root_dir 之外时，才补充扫描外部目录
+        extra_roots = [self.result_dir, Path(self.default_source_db).parent, *self._allowed_source_dirs()]
+        scanned_roots: set[str] = {root_norm}
+        for directory in extra_roots:
+            resolved_dir = directory.expanduser().resolve()
+            dir_norm = os.path.normcase(str(resolved_dir))
             if dir_norm in scanned_roots:
                 continue
+            try:
+                resolved_dir.relative_to(self.root_dir)
+                continue  # 已在 root_dir 单趟扫描覆盖范围内
+            except ValueError:
+                pass
             scanned_roots.add(dir_norm)
-            for db_file in self._iter_db_files(directory, max_depth=6):
+            for db_file in self._iter_db_files(resolved_dir, max_depth=6):
                 add_path(db_file)
 
         # 按相对路径稳定排序，再追加不存在的默认源库兜底（确保真实存在的源库永远排前面）
@@ -1646,7 +1722,17 @@ class Store:
         start: int | None = None,
         end: int | None = None,
     ) -> list[str]:
-        """解析查询/展示可用的真实字段清单：对 ['*'] 合并已落盘结果表列与当前源表业务列。"""
+        """解析查询/展示可用的真实字段清单：非 '*' 场景零磁盘 I/O 直接返回，'*' 合并已落盘结果表与源表列。"""
+        if item["fields"] != ["*"]:
+            out: list[str] = []
+            seen: set[str] = set()
+            for f in item["fields"]:
+                low = f.lower()
+                if low in _RESULT_KEYS or not _IDENT.match(f) or low in seen:
+                    continue
+                seen.add(low)
+                out.append(f)
+            return out
         cols, _ = self._discover_item_schema(raw, item, start, end)
         return cols
 
@@ -1932,6 +2018,7 @@ class Store:
         row_keys: list[str] | None = None,
         order: str = "asc",
         item_id: str | None = None,
+        include_total: bool = True,
     ) -> dict[str, Any]:
         order_norm = order.lower()
         if order_norm not in ("asc", "desc"):
@@ -1949,11 +2036,15 @@ class Store:
         rows: list[dict[str, Any]] = []
         tables: list[str] = []
         total_rows = 0
+        has_more = False
         dir_sql = "DESC" if order_norm == "desc" else "ASC"
 
         for db_path, table in self._iter_targets_for_range(raw, start, end, order_norm, selected_item["item_id"]):
             if not db_path.exists():
                 continue
+            if not include_total and len(rows) >= limit:
+                has_more = True
+                break
             with self._connect_readonly(db_path) as conn:
                 if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                     continue
@@ -1983,7 +2074,34 @@ class Store:
                         total_rows += len(fetched)
                         continue
                     rows.extend(dict(row) for row in fetched[:page_size])
-                    total_rows += int(conn.execute(f"SELECT COUNT(*) FROM {self._quote(table)} WHERE {where}", params).fetchone()[0])
+                    has_more = True
+                    if include_total:
+                        total_rows += int(conn.execute(f"SELECT COUNT(*) FROM {self._quote(table)} WHERE {where}", params).fetchone()[0])
+                    else:
+                        total_rows = len(rows)
+                        break
+                    continue
+
+                if not include_total:
+                    existing = {row[1].lower() for row in conn.execute(f"PRAGMA table_info({self._quote(table)})")}
+                    field_sql = ", ".join(
+                        f"{self._quote(field) if field.lower() in existing else 'NULL'} AS {self._quote(field)}"
+                        for field in selected
+                    )
+                    page_size = limit - len(rows)
+                    fetched = conn.execute(
+                        f"SELECT sample_time,row_key,{field_sql} FROM {self._quote(table)} "
+                        f"WHERE {where} ORDER BY sample_time {dir_sql}, row_key {dir_sql} LIMIT ? OFFSET ?",
+                        [*params, page_size + 1, offset],
+                    ).fetchall()
+                    if len(fetched) > page_size:
+                        has_more = True
+                        fetched = fetched[:page_size]
+                    rows.extend(dict(row) for row in fetched)
+                    total_rows = requested_offset + len(rows)
+                    offset = 0
+                    if len(rows) >= limit:
+                        break
                     continue
 
                 count = int(conn.execute(f"SELECT COUNT(*) FROM {self._quote(table)} WHERE {where}", params).fetchone()[0])
@@ -2016,6 +2134,7 @@ class Store:
             "rows": rows,
             "tables": tables,
             "total_rows": total_rows,
+            "has_more": bool(has_more or (requested_offset + len(rows) < total_rows)),
             "limit": limit,
             "offset": requested_offset,
             "order": order_norm,
@@ -2113,19 +2232,44 @@ class Store:
         series_truncated = False
         target_list = self._iter_targets_for_range(raw, start, end, "asc", selected_item["item_id"])
 
-        # 阶段 1：快速确定本次曲线要绘制的 row_key 集合（最多 safe_max_series 个）
-        if clean_keys:
-            if len(clean_keys) > safe_max_series:
-                series_truncated = True
-                effective_keys = clean_keys[:safe_max_series]
+        # 在本次 query_series 调用内按路径复用只读连接，避免对 GB 级大 WAL 库反复 open/close 3~4 次
+        opened_conns: dict[str, sqlite3.Connection] = {}
+        table_exists_cache: dict[tuple[str, str], bool] = {}
+
+        def _get_ro_conn(db_p: Path) -> sqlite3.Connection:
+            key = os.path.normcase(str(db_p.resolve()))
+            conn = opened_conns.get(key)
+            if conn is None:
+                uri = db_p.expanduser().resolve().as_uri() + "?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=30, check_same_thread=False)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=5000")
+                opened_conns[key] = conn
+            return conn
+
+        def _has_table(conn: sqlite3.Connection, db_p: Path, tbl: str) -> bool:
+            tk = (os.path.normcase(str(db_p.resolve())), tbl)
+            if tk not in table_exists_cache:
+                table_exists_cache[tk] = (
+                    conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone()
+                    is not None
+                )
+            return table_exists_cache[tk]
+
+        try:
+            # 阶段 1：快速确定本次曲线要绘制的 row_key 集合（最多 safe_max_series 个）
+            if clean_keys:
+                if len(clean_keys) > safe_max_series:
+                    series_truncated = True
+                    effective_keys = clean_keys[:safe_max_series]
+                else:
+                    effective_keys = list(clean_keys)
             else:
-                effective_keys = list(clean_keys)
-        else:
-            for db_path, table in target_list:
-                if not db_path.exists():
-                    continue
-                with self._connect_readonly(db_path) as conn:
-                    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                for db_path, table in target_list:
+                    if not db_path.exists():
+                        continue
+                    conn = _get_ro_conn(db_path)
+                    if not _has_table(conn, db_path, table):
                         continue
                     q_tbl = self._quote(table)
                     latest_row = conn.execute(
@@ -2158,47 +2302,47 @@ class Store:
                                 if len(discovered_keys) > safe_max_series:
                                     series_truncated = True
                                     break
-                if series_truncated:
-                    break
-            effective_keys = sorted(discovered_keys[:safe_max_series])
+                    if series_truncated:
+                        break
+                effective_keys = sorted(discovered_keys[:safe_max_series])
 
-        # series_map[row_key] = dict[ts -> dict[field -> value]]
-        series_map: dict[str, dict[int, dict[str, Any]]] = {}
-        stats_acc: dict[str, dict[str, dict[str, Any]]] = {}
-        raw_loaded = 0
-        truncated = False
-        effective_bucket = bucket
+            # series_map[row_key] = dict[ts -> dict[field -> value]]
+            series_map: dict[str, dict[int, dict[str, Any]]] = {}
+            stats_acc: dict[str, dict[str, dict[str, Any]]] = {}
+            raw_loaded = 0
+            truncated = False
+            effective_bucket = bucket
 
-        def update_stats(rk: str, ts: int, field: str, value: Any) -> None:
-            if value is None or value == "":
-                return
-            rk_stats = stats_acc.setdefault(rk, {})
-            item = rk_stats.setdefault(
-                field,
-                {"count": 0, "num_count": 0, "sum": 0.0, "min": None, "max": None, "latest": None, "latest_time": -1},
-            )
-            item["count"] += 1
-            if ts >= item["latest_time"]:
-                item["latest_time"] = ts
-                item["latest"] = value
-            try:
-                num = float(value)
-                if num == num:  # 排除 NaN
-                    item["num_count"] += 1
-                    item["sum"] += num
-                    item["min"] = num if item["min"] is None else min(item["min"], num)
-                    item["max"] = num if item["max"] is None else max(item["max"], num)
-            except (TypeError, ValueError):
-                pass
+            def update_stats(rk: str, ts: int, field: str, value: Any) -> None:
+                if value is None or value == "":
+                    return
+                rk_stats = stats_acc.setdefault(rk, {})
+                item = rk_stats.setdefault(
+                    field,
+                    {"count": 0, "num_count": 0, "sum": 0.0, "min": None, "max": None, "latest": None, "latest_time": -1},
+                )
+                item["count"] += 1
+                if ts >= item["latest_time"]:
+                    item["latest_time"] = ts
+                    item["latest"] = value
+                try:
+                    num = float(value)
+                    if num == num:  # 排除 NaN
+                        item["num_count"] += 1
+                        item["sum"] += num
+                        item["min"] = num if item["min"] is None else min(item["min"], num)
+                        item["max"] = num if item["max"] is None else max(item["max"], num)
+                except (TypeError, ValueError):
+                    pass
 
-        if effective_keys:
-            placeholders = ",".join("?" for _ in effective_keys)
-            # 先按限定后的 effective_keys 统计总命中点数（走 idx_rk_t 覆盖索引，极快）
-            for db_path, table in target_list:
-                if not db_path.exists():
-                    continue
-                with self._connect_readonly(db_path) as conn:
-                    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            if effective_keys:
+                placeholders = ",".join("?" for _ in effective_keys)
+                # 先按限定后的 effective_keys 统计总命中点数（走 idx_rk_t 覆盖索引，复用已打开连接）
+                for db_path, table in target_list:
+                    if not db_path.exists():
+                        continue
+                    conn = _get_ro_conn(db_path)
+                    if not _has_table(conn, db_path, table):
                         continue
                     tables.append(table)
                     q_tbl = self._quote(table)
@@ -2207,21 +2351,21 @@ class Store:
                     cnt = int(conn.execute(f"SELECT COUNT(*) FROM {q_tbl} WHERE {where}", params).fetchone()[0])
                     total_raw_rows += cnt
 
-            span = max(1, end - start)
-            per_key_estimate = total_raw_rows / max(1, len(effective_keys))
-            if agg_norm != "raw" and effective_bucket == 0 and per_key_estimate > max_points:
-                effective_bucket = max(1, int(span // max_points) + 1)
-            if agg_norm == "raw":
-                effective_bucket = 0
+                span = max(1, end - start)
+                per_key_estimate = total_raw_rows / max(1, len(effective_keys))
+                if agg_norm != "raw" and effective_bucket == 0 and per_key_estimate > max_points:
+                    effective_bucket = max(1, int(span // max_points) + 1)
+                if agg_norm == "raw":
+                    effective_bucket = 0
 
-            for db_path, table in target_list:
-                if effective_bucket == 0 and raw_loaded >= max_raw:
-                    truncated = True
-                    break
-                if not db_path.exists():
-                    continue
-                with self._connect_readonly(db_path) as conn:
-                    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                for db_path, table in target_list:
+                    if effective_bucket == 0 and raw_loaded >= max_raw:
+                        truncated = True
+                        break
+                    if not db_path.exists():
+                        continue
+                    conn = _get_ro_conn(db_path)
+                    if not _has_table(conn, db_path, table):
                         continue
                     q_tbl = self._quote(table)
                     existing = {row[1].lower() for row in conn.execute(f"PRAGMA table_info({q_tbl})")}
@@ -2294,6 +2438,12 @@ class Store:
                                     val = val[:120]
                                 point[field] = val
                                 update_stats(rk, ts, field, val)
+        finally:
+            for c in opened_conns.values():
+                try:
+                    c.close()
+                except Exception:
+                    pass
 
         series_out: list[dict[str, Any]] = []
         for rk in sorted(series_map):
@@ -2428,10 +2578,64 @@ class Store:
             "items": items,
         }
 
+    @staticmethod
+    def _db_file_stamp_and_total_bytes(path: Path) -> tuple[tuple[int, int, int, int], int, int, int]:
+        """获取主库与可选 -wal 文件的联合时间戳签名，用于大库缓存校验与阈值判定。"""
+        st = path.stat()
+        wal_path = path.with_name(f"{path.name}-wal")
+        wal_mtime = 0
+        wal_size = 0
+        try:
+            wst = wal_path.stat()
+            wal_mtime = wst.st_mtime_ns
+            wal_size = wst.st_size
+        except OSError:
+            pass
+        stamp = (st.st_mtime_ns, st.st_size, wal_mtime, wal_size)
+        modified_at = int(max(st.st_mtime, wal_mtime / 1_000_000_000 if wal_mtime else 0))
+        return stamp, st.st_size, st.st_size + wal_size, modified_at
+
+    def _fast_table_row_count(
+        self,
+        conn: sqlite3.Connection,
+        table: str,
+        db_total_bytes: int,
+    ) -> tuple[int, bool]:
+        """按库体量自动选择精确 COUNT(*)（中小库）或 O(1) _rowid_ 探针（GB 级大库），杜绝 30s+ 全表扫描卡死。"""
+        q_tbl = self._quote(table)
+        if db_total_bytes <= self._exact_count_max_bytes:
+            cnt = int(conn.execute(f"SELECT COUNT(*) FROM {q_tbl}").fetchone()[0] or 0)
+            return cnt, False
+        # 大库 O(1) 快速估算路径：必须拆成两条独立单聚合查询，才能命中 B-Tree 首尾 O(1) SEARCH（<1ms）；
+        # 若合并写为 SELECT MIN(_rowid_), MAX(_rowid_) 会导致 SQLite 优化器退化为全表/全索引 SCAN
+        try:
+            min_row = conn.execute(f"SELECT MIN(_rowid_) FROM {q_tbl}").fetchone()
+            max_row = conn.execute(f"SELECT MAX(_rowid_) FROM {q_tbl}").fetchone()
+            if min_row and max_row and min_row[0] is not None and max_row[0] is not None:
+                return max(0, int(max_row[0]) - int(min_row[0]) + 1), True
+            return 0, True
+        except sqlite3.Error:
+            pass
+        # 回退 1：若库中已有 ANALYZE 产出的 sqlite_stat1，直接读取估算行数
+        try:
+            st_row = conn.execute("SELECT stat FROM sqlite_stat1 WHERE tbl=? LIMIT 1", (table,)).fetchone()
+            if st_row and st_row[0]:
+                first_tok = str(st_row[0]).split()[0]
+                if first_tok.isdigit():
+                    return int(first_tok), True
+        except sqlite3.Error:
+            pass
+        # 回退 2：基于页数与页大小粗估，绝不触发 GB 级全表扫描
+        try:
+            pc = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+            ps = int(conn.execute("PRAGMA page_size").fetchone()[0] or 4096)
+            return max(0, (pc * ps) // 128), True
+        except sqlite3.Error:
+            return 0, True
+
     def _inspect_result_db_meta(self, path: Path) -> dict[str, Any]:
-        """按文件 (mtime_ns, size) 缓存结果库全部业务表的统计元数据，避免轮询反复全表 COUNT(*)。"""
-        stat = path.stat()
-        stamp = (stat.st_mtime_ns, stat.st_size)
+        """按主库+-wal 联合签名缓存结果库统计元数据，配按路径单飞锁防惊群，大库自动走 O(1) 探针。"""
+        stamp, file_size, total_bytes, modified_at = self._db_file_stamp_and_total_bytes(path)
         cache_key = os.path.normcase(str(path.resolve()))
         with self._meta_cache_lock:
             cached = self._result_meta_cache.get(cache_key)
@@ -2439,61 +2643,78 @@ class Store:
                 out = dict(cached[1])
                 out["tables"] = list(out.get("tables", []))
                 return out
+            path_lock = self._result_meta_locks.get(cache_key)
+            if path_lock is None:
+                path_lock = threading.Lock()
+                self._result_meta_locks[cache_key] = path_lock
 
-        meta: dict[str, Any] = {
-            "size_bytes": stat.st_size,
-            "modified_at": int(stat.st_mtime),
-            "row_count": 0,
-            "min_sample_time": None,
-            "max_sample_time": None,
-            "rtdb_registered": False,
-            "table_count": 0,
-            "tables": [],
-        }
-        try:
-            with self._connect_readonly(path) as conn:
-                biz_tables = [
-                    str(r[0])
-                    for r in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-                    ).fetchall()
-                    if str(r[0]).lower() not in REGISTRY_TABLES and _IDENT.match(str(r[0]))
-                ]
-                total_rows = 0
-                min_ts: int | None = None
-                max_ts: int | None = None
-                valid_tables: list[str] = []
-                for table in biz_tables:
-                    cols = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info({self._quote(table)})")}
-                    if "sample_time" not in cols:
-                        continue
-                    valid_tables.append(table)
-                    q_tbl = self._quote(table)
-                    # 将 MIN/MAX 与 COUNT(*) 分离：MIN/MAX 直接命中主键索引 (<0.1ms)，比合并扫描快 4~5 倍
-                    cnt = int(conn.execute(f"SELECT COUNT(*) FROM {q_tbl}").fetchone()[0] or 0)
-                    mn = conn.execute(f"SELECT MIN(sample_time) FROM {q_tbl}").fetchone()[0]
-                    mx = conn.execute(f"SELECT MAX(sample_time) FROM {q_tbl}").fetchone()[0]
-                    total_rows += cnt
-                    if mn is not None:
-                        val_mn = int(mn)
-                        min_ts = val_mn if min_ts is None else min(min_ts, val_mn)
-                    if mx is not None:
-                        val_mx = int(mx)
-                        max_ts = val_mx if max_ts is None else max(max_ts, val_mx)
-                meta["row_count"] = total_rows
-                meta["min_sample_time"] = min_ts
-                meta["max_sample_time"] = max_ts
-                meta["tables"] = valid_tables
-                meta["table_count"] = len(valid_tables)
-                meta["rtdb_registered"] = (
-                    conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rtdb_schema_tables'").fetchone()
-                    is not None
-                )
-        except sqlite3.Error:
-            pass
-        with self._meta_cache_lock:
-            self._result_meta_cache[cache_key] = (stamp, {**meta, "tables": list(meta["tables"])})
-        return meta
+        # 单飞保护：同一大库并发请求只由一个线程读盘，其余直接复用刚刷新的缓存
+        with path_lock:
+            with self._meta_cache_lock:
+                cached = self._result_meta_cache.get(cache_key)
+                if cached is not None and cached[0] == stamp:
+                    out = dict(cached[1])
+                    out["tables"] = list(out.get("tables", []))
+                    return out
+
+            meta: dict[str, Any] = {
+                "size_bytes": file_size,
+                "modified_at": modified_at,
+                "row_count": 0,
+                "row_count_estimated": False,
+                "min_sample_time": None,
+                "max_sample_time": None,
+                "rtdb_registered": False,
+                "table_count": 0,
+                "tables": [],
+            }
+            try:
+                with self._connect_readonly(path) as conn:
+                    biz_tables = [
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                        ).fetchall()
+                        if str(r[0]).lower() not in REGISTRY_TABLES and _IDENT.match(str(r[0]))
+                    ]
+                    total_rows = 0
+                    any_estimated = False
+                    min_ts: int | None = None
+                    max_ts: int | None = None
+                    valid_tables: list[str] = []
+                    for table in biz_tables:
+                        cols = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info({self._quote(table)})")}
+                        if "sample_time" not in cols:
+                            continue
+                        valid_tables.append(table)
+                        q_tbl = self._quote(table)
+                        # 将 MIN/MAX 与行数统计分离：MIN/MAX 直接命中主键索引，大库行数走 O(1) _rowid_ 探针
+                        cnt, is_est = self._fast_table_row_count(conn, table, total_bytes)
+                        any_estimated = any_estimated or is_est
+                        mn = conn.execute(f"SELECT MIN(sample_time) FROM {q_tbl}").fetchone()[0]
+                        mx = conn.execute(f"SELECT MAX(sample_time) FROM {q_tbl}").fetchone()[0]
+                        total_rows += cnt
+                        if mn is not None:
+                            val_mn = int(mn)
+                            min_ts = val_mn if min_ts is None else min(min_ts, val_mn)
+                        if mx is not None:
+                            val_mx = int(mx)
+                            max_ts = val_mx if max_ts is None else max(max_ts, val_mx)
+                    meta["row_count"] = total_rows
+                    meta["row_count_estimated"] = any_estimated
+                    meta["min_sample_time"] = min_ts
+                    meta["max_sample_time"] = max_ts
+                    meta["tables"] = valid_tables
+                    meta["table_count"] = len(valid_tables)
+                    meta["rtdb_registered"] = (
+                        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rtdb_schema_tables'").fetchone()
+                        is not None
+                    )
+            except sqlite3.Error:
+                pass
+            with self._meta_cache_lock:
+                self._result_meta_cache[cache_key] = (stamp, {**meta, "tables": list(meta["tables"])})
+            return meta
 
     def runtime_status(self, samp_id: int) -> dict[str, Any]:
         return self._runtime_status_from_row(self._raw_definition(samp_id))
@@ -2599,6 +2820,7 @@ class Store:
                         "size_bytes": meta["size_bytes"],
                         "modified_at": meta["modified_at"],
                         "row_count": meta["row_count"],
+                        "row_count_estimated": bool(meta.get("row_count_estimated", False)),
                         "table_count": meta["table_count"],
                         "tables": meta["tables"],
                         "min_sample_time": meta["min_sample_time"],
@@ -2641,6 +2863,7 @@ class Store:
                         "size_bytes": meta["size_bytes"],
                         "modified_at": meta["modified_at"],
                         "row_count": meta["row_count"],
+                        "row_count_estimated": bool(meta.get("row_count_estimated", False)),
                         "table_count": meta["table_count"],
                         "tables": meta["tables"],
                         "min_sample_time": meta["min_sample_time"],
@@ -2701,21 +2924,23 @@ class Store:
                 ).fetchall()
                 if str(r[0]).lower() not in REGISTRY_TABLES and _IDENT.match(str(r[0]))
             ]
+            _, _, target_total_bytes, _ = self._db_file_stamp_and_total_bytes(target)
             for tbl in biz_tables:
                 info = conn.execute(f"PRAGMA table_info({self._quote(tbl)})").fetchall()
                 cols = [{"name": str(r[1]), "type": _normalize_sql_type(str(r[2])), "pk": int(r[5])} for r in info]
                 col_names = [c["name"] for c in cols]
+                q_tbl = self._quote(tbl)
+                cnt, is_est = self._fast_table_row_count(conn, tbl, target_total_bytes)
                 if "sample_time" in {c.lower() for c in col_names}:
-                    cnt, mn, mx = conn.execute(
-                        f"SELECT COUNT(*), MIN(sample_time), MAX(sample_time) FROM {self._quote(tbl)}"
-                    ).fetchone()
+                    mn = conn.execute(f"SELECT MIN(sample_time) FROM {q_tbl}").fetchone()[0]
+                    mx = conn.execute(f"SELECT MAX(sample_time) FROM {q_tbl}").fetchone()[0]
                 else:
-                    cnt = conn.execute(f"SELECT COUNT(*) FROM {self._quote(tbl)}").fetchone()[0]
                     mn, mx = None, None
                 tables_info.append(
                     {
                         "name": tbl,
                         "row_count": int(cnt or 0),
+                        "row_count_estimated": is_est,
                         "min_sample_time": int(mn) if mn is not None else None,
                         "max_sample_time": int(mx) if mx is not None else None,
                         "columns": cols,

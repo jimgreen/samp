@@ -33,8 +33,8 @@ SERVER_INFO = {"name": "samp-mcp", "version": "0.2.0"}
 
 
 def _compact_json(data: Any, max_chars: int = 48000) -> str:
-    """将结构化结果序列化为紧凑 UTF-8 JSON，超长时优雅截断防止撑爆 AI 上下文。"""
-    text = json.dumps(data, ensure_ascii=False, indent=2)
+    """将结构化结果序列化为紧凑 UTF-8 JSON，减小体积、加速传输并防止撑爆 AI 上下文。"""
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     if len(text) <= max_chars:
         return text
     return (
@@ -916,6 +916,7 @@ class SampMcpServer:
             row_keys=args.get("row_keys") or None,
             order=str(args.get("order") or "desc"),
             item_id=args.get("item_id") or None,
+            include_total=False,
         )
         # 精简 definition 冗余键节省 AI Token
         res["definition"] = {"id": res["definition"]["id"], "samp_name": res["definition"]["samp_name"]}

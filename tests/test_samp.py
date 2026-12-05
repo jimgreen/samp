@@ -2835,3 +2835,126 @@ def test_ai_harness_50_concurrent_users_steer_cancel_and_isolation(tmp_path):
     finally:
         mock_srv.shutdown()
         mock_srv.server_close()
+
+
+def test_mcp_and_store_large_db_fast_paths_and_scandir(tmp_path):
+    """验证大库 O(1) 行数估算路径、单趟 scandir 共享缓存及 MCP 紧凑分页查询。"""
+    import json
+
+    definition_db = tmp_path / "samp_define.db"
+    source_db = tmp_path / "source.db"
+    results_dir = tmp_path / "results"
+    # 制造应被跳过的目录（.venv / node_modules），确认 scandir 自动忽略
+    ignored_dir = tmp_path / ".venv"
+    ignored_dir.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(ignored_dir / "ignored.db")) as conn:
+        conn.execute("CREATE TABLE dummy (id INTEGER PRIMARY KEY)")
+
+    store = Store(definition_db, source_db, results_dir, root_dir=tmp_path)
+    store.replace_source_rows(
+        "meter",
+        [
+            {"row_key": "K1", "values": {"voltage": 220.1}},
+            {"row_key": "K2", "values": {"voltage": 221.2}},
+            {"row_key": "K3", "values": {"voltage": 222.3}},
+        ],
+        source_db,
+    )
+    definition = store.upsert_definition(
+        {
+            "name": "fast_path_demo",
+            "source_database": str(source_db),
+            "source_table": "meter",
+            "fields": ["voltage"],
+            "interval_seconds": 60,
+        }
+    )
+    t0 = calendar.timegm((2026, 3, 1, 0, 0, 0))
+    res = store.run_sample(definition["id"], t0)
+    db_path = res["database"]
+
+    # 1. 中小库默认走精确 COUNT(*)
+    dbs_exact = store.list_result_databases(refresh=True)
+    assert len(dbs_exact) == 1
+    assert dbs_exact[0]["row_count"] == 3
+    assert dbs_exact[0]["row_count_estimated"] is False
+    rel_db_path = dbs_exact[0]["path"]
+    insp_exact = store.inspect_result_database(rel_db_path)
+    assert insp_exact["tables"][0]["row_count"] == 3
+    assert insp_exact["tables"][0]["row_count_estimated"] is False
+
+    # 2. 模拟大库阈值（1 字节）触发 O(1) _rowid_ 估算快速路径
+    orig_max = store._exact_count_max_bytes
+    try:
+        store._exact_count_max_bytes = 1
+        with store._meta_cache_lock:
+            store._result_meta_cache.clear()
+        dbs_fast = store.list_result_databases(refresh=True)
+        assert len(dbs_fast) == 1
+        assert dbs_fast[0]["row_count"] == 3
+        assert dbs_fast[0]["row_count_estimated"] is True
+        insp_fast = store.inspect_result_database(rel_db_path)
+        assert insp_fast["tables"][0]["row_count"] == 3
+        assert insp_fast["tables"][0]["row_count_estimated"] is True
+    finally:
+        store._exact_count_max_bytes = orig_max
+
+    # 3. 单趟 os.scandir() 缓存共享与忽略目录过滤
+    dirs = store.list_directories(refresh=True)
+    assert any("results" in d for d in dirs)
+    assert not any(".venv" in d for d in dirs)
+    assert store._raw_db_files_cache is not None
+    scan_ts = store._raw_db_files_cache[0]
+    src_dbs = store.list_source_databases()
+    assert store._raw_db_files_cache[0] == scan_ts  # 直接命中同一趟扫描缓存
+    assert any("source.db" in d for d in src_dbs)
+    assert not any("ignored.db" in d for d in src_dbs)
+
+    # 4. query_samples(include_total=False) 跳过区间 COUNT(*) 并准确返回 has_more
+    page1 = store.query_samples(definition["id"], t0 - 10, t0 + 10, limit=2, include_total=False)
+    assert len(page1["rows"]) == 2
+    assert page1["has_more"] is True
+    assert page1["total_rows"] == 2
+    page1_exact = store.query_samples(definition["id"], t0 - 10, t0 + 10, limit=2, include_total=True)
+    assert page1_exact["total_rows"] == 3
+    assert page1_exact["has_more"] is True
+    page_all = store.query_samples(definition["id"], t0 - 10, t0 + 10, limit=5, include_total=False)
+    assert len(page_all["rows"]) == 3
+    assert page_all["has_more"] is False
+    assert page_all["total_rows"] == 3
+
+    # 5. MCP 工具返回紧凑 JSON（无多行缩进）且 samp_query_samples 走快速分页
+    app = create_app(definition_db, source_db, results_dir, enable_scheduler=False, root_dir=tmp_path)
+    with TestClient(app) as client:
+        r_init = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "pytest", "version": "1"}},
+            },
+        )
+        assert r_init.status_code == 200
+        sid = r_init.headers.get("Mcp-Session-Id")
+        headers = {"Mcp-Session-Id": sid} if sid else {}
+        r_samples = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "samp_query_samples",
+                    "arguments": {"samp_id": definition["id"], "start": t0 - 10, "end": t0 + 10, "limit": 2},
+                },
+            },
+        )
+        assert r_samples.status_code == 200
+        text_payload = r_samples.json()["result"]["content"][0]["text"]
+        assert "\n  " not in text_payload  # 紧凑 JSON 无 2 空格缩进
+        parsed = json.loads(text_payload)
+        assert len(parsed["rows"]) == 2
+        assert parsed["has_more"] is True
+        assert parsed["total_rows"] == 2
