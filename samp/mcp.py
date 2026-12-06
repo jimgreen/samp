@@ -56,19 +56,20 @@ def _build_client_config(host: str, port: int, root_dir: str, read_only: bool) -
 
 
 def main() -> None:
+    from . import config as app_config
+
     parser = argparse.ArgumentParser(description="启动 SAMP MCP 服务（支持 Streamable HTTP 与 Stdio）")
+    app_config.add_config_arguments(parser, service="mcp")
     parser.add_argument(
         "--transport",
         choices=("http", "stdio"),
         default="http",
         help="传输协议：http=Streamable HTTP（推荐，默认）| stdio=标准输入输出管道",
     )
-    parser.add_argument("--root-dir", default=str(ROOT_DIR), help="工作根目录（默认 SAMP_ROOT_DIR）")
+    parser.add_argument("--root-dir", default=None, help="兼容旧参数：工作根目录（未指定时由 workspace/runtime/scene 推导）")
     parser.add_argument("--db", default=str(DEFAULT_DEFINITION_DB), help="采样定义库路径（相对根目录）")
     parser.add_argument("--source-db", default=str(DEFAULT_SOURCE_DB), help="默认源库路径（相对根目录）")
     parser.add_argument("--result-dir", default=str(DEFAULT_RESULT_DIR), help="结果库目录（相对根目录）")
-    parser.add_argument("--host", default="127.0.0.1", help="HTTP 模式监听地址")
-    parser.add_argument("--port", type=int, default=8877, help="HTTP 模式监听端口（默认 8877）")
     parser.add_argument("--tool-prefix", default="samp_", help="工具名前缀（默认 samp_，便于多系统适配层统一命名）")
     parser.add_argument("--read-only", action="store_true", help="强制只读模式：隐藏并禁止全部写/高危工具")
     parser.add_argument(
@@ -78,9 +79,13 @@ def main() -> None:
     )
     parser.add_argument("--print-config", action="store_true", help="打印主流 AI 客户端接入配置 JSON 并退出")
     args = parser.parse_args()
+    cfg = app_config.apply_cli_config(args, service="mcp")
+    effective_root = args.root_dir if args.root_dir else str(cfg.scene_dir)
+    mcp_host = cfg.host
+    mcp_port = cfg.get_port("mcp")
 
     if args.print_config:
-        print(json.dumps(_build_client_config(args.host, args.port, args.root_dir, args.read_only), ensure_ascii=False, indent=2))
+        print(json.dumps(_build_client_config(mcp_host, mcp_port, effective_root, args.read_only), ensure_ascii=False, indent=2))
         return
 
     if args.transport == "stdio":
@@ -89,7 +94,7 @@ def main() -> None:
         from .scheduler import SamplingScheduler
         from .store import Store
 
-        store = Store(args.db, args.source_db, args.result_dir, root_dir=args.root_dir)
+        store = Store(args.db, args.source_db, args.result_dir, root_dir=effective_root)
         scheduler = SamplingScheduler(store, workers=2, align=True)
         scheduler.mark_disabled()
         fleet = FleetAggregator(store, scheduler, scheduler.runtime_store)
@@ -114,12 +119,12 @@ def main() -> None:
         source_db=args.source_db,
         result_dir=args.result_dir,
         enable_scheduler=False,
-        root_dir=args.root_dir,
+        root_dir=effective_root,
         admin_password=args.admin_password or None,
         mcp_read_only=bool(args.read_only),
         mcp_tool_prefix=args.tool_prefix,
     )
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=mcp_host, port=mcp_port)
 
 
 if __name__ == "__main__":

@@ -41,8 +41,11 @@ def run(
 
 
 if __name__ == "__main__":
+    from . import config as app_config
+
     parser = argparse.ArgumentParser(description="SAMP 独立自动采样进程")
-    parser.add_argument("--root-dir", default=str(ROOT_DIR), help="工作根目录（相对路径解析基准）")
+    app_config.add_config_arguments(parser)
+    parser.add_argument("--root-dir", default=None, help="兼容旧参数：工作根目录（未指定时由 workspace/runtime/scene 推导）")
     parser.add_argument("--db", default=str(DEFAULT_DEFINITION_DB), help="采样定义库路径（默认相对根目录）")
     parser.add_argument("--source-db", default=str(DEFAULT_SOURCE_DB), help="默认源库路径（默认相对根目录）")
     parser.add_argument("--result-dir", default=str(DEFAULT_RESULT_DIR), help="年度结果库存储目录（默认相对根目录）")
@@ -50,4 +53,6 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=4, help="并行采样线程数")
     parser.add_argument("--no-align", action="store_true", help="禁用整周期时间对齐")
     args = parser.parse_args()
-    run(args.db, args.source_db, args.result_dir, args.once, args.workers, align=not args.no_align, root_dir=args.root_dir)
+    cfg = app_config.apply_cli_config(args)
+    effective_root = args.root_dir if args.root_dir else str(cfg.scene_dir)
+    run(args.db, args.source_db, args.result_dir, args.once, args.workers, align=not args.no_align, root_dir=effective_root)

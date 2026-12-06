@@ -41,10 +41,12 @@ _SKIP_SCAN_DIRS = {
     "dist",
     "build",
 }
+from . import config as app_config
+
 _EXACT_COUNT_DEFAULT_MAX_MB = 64
 _SOURCE_DB_SUFFIXES = {".db", ".sqlite3", ".sqlite"}
-ROOT_DIR = Path(os.getenv("SAMP_ROOT_DIR", r"D:\codex\workspace"))
-SQLITE_DIR = Path(os.getenv("SAMP_SQLITE_DIR", str(ROOT_DIR / "samp")))
+ROOT_DIR = app_config.get_scene_dir()
+SQLITE_DIR = Path(os.getenv("SAMP_SQLITE_DIR", str(app_config.get_config().samp_dir)))
 DEFAULT_DEFINITION_DB: Path = (
     SQLITE_DIR / "samp_define.db" if "SAMP_SQLITE_DIR" in os.environ else Path("samp/samp_define.db")
 )
