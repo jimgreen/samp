@@ -54,6 +54,17 @@ DEFAULT_SOURCE_DB: Path = (
     SQLITE_DIR / "source.db" if "SAMP_SQLITE_DIR" in os.environ else Path("source.db")
 )
 DEFAULT_RESULT_DIR: Path = SQLITE_DIR if "SAMP_SQLITE_DIR" in os.environ else Path("samp")
+
+
+def _sync_module_paths(cfg: app_config.RuntimeConfig) -> None:
+    """配置热更新时同步模块级兼容路径常量。"""
+    global ROOT_DIR, SQLITE_DIR
+    ROOT_DIR = cfg.scene_dir
+    if "SAMP_SQLITE_DIR" not in os.environ:
+        SQLITE_DIR = cfg.samp_dir
+
+
+app_config.register_config_listener(_sync_module_paths)
 LOGGER = logging.getLogger(__name__)
 
 
@@ -199,7 +210,7 @@ class Store:
         elif def_path.is_absolute():
             self.root_dir = def_path.expanduser().resolve().parent
         else:
-            self.root_dir = ROOT_DIR.expanduser().resolve()
+            self.root_dir = app_config.get_scene_dir().expanduser().resolve()
         self.root_dir.mkdir(parents=True, exist_ok=True)
 
         self.definition_db = str(self.resolve_path(definition_db))

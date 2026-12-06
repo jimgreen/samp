@@ -5,13 +5,11 @@ from __future__ import annotations
 import argparse
 import os
 
-import uvicorn
-
 from . import config as app_config
 from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="启动 SAMP 采样 Web 服务")
     app_config.add_config_arguments(parser, service="web")
     parser.add_argument("--root-dir", default=None, help="兼容旧参数：工作根目录（未指定时由 workspace/runtime/scene 推导）")
@@ -28,9 +26,21 @@ def main() -> None:
     )
     parser.add_argument("--mcp-read-only", action="store_true", help="将内置 /mcp 端点锁定为只读模式（仅暴露只读工具）")
     parser.add_argument("--mcp-tool-prefix", default="samp_", help="内置 /mcp 端点的工具名前缀（默认 samp_）")
-    args = parser.parse_args()
-    cfg = app_config.apply_cli_config(args, service="web")
+    args = parser.parse_args(argv)
+    # 兼容 port=0 绑定系统随机空闲端口（不进入 normalize_port 1..65535 校验）
+    is_ephemeral_port = args.port == 0 and not isinstance(args.port, bool)
+    cfg = app_config.configure(
+        workspace=args.workspace,
+        runtime=args.runtime,
+        scene=args.scene,
+        host=args.host,
+        port=None if is_ephemeral_port else args.port,
+        service="web",
+    )
+    bind_host = cfg.host
+    bind_port = 0 if is_ephemeral_port else cfg.get_port("web")
     effective_root = args.root_dir if args.root_dir else str(cfg.scene_dir)
+    import uvicorn
     from .app import create_app
 
     app = create_app(
@@ -45,7 +55,7 @@ def main() -> None:
         mcp_read_only=bool(args.mcp_read_only),
         mcp_tool_prefix=args.mcp_tool_prefix,
     )
-    uvicorn.run(app, host=cfg.host, port=cfg.get_port("web"))
+    uvicorn.run(app, host=bind_host, port=bind_port)
 
 
 if __name__ == "__main__":

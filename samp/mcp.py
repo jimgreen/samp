@@ -1,8 +1,8 @@
 """SAMP MCP 服务命令行入口（默认 Streamable HTTP，同时兼容 Stdio）。
 
 示例：
-1. 启动独立 Streamable HTTP MCP 服务（默认 http://127.0.0.1:8878/mcp）：
-   python -m samp.mcp --host 127.0.0.1 --port 8878
+1. 启动独立 Streamable HTTP MCP 服务（默认监听地址与端口读取根目录 config.py，如 PORTS["mcp"]）：
+   python -m samp.mcp
 2. 启动只读模式 Stdio MCP 服务（供本地管道直连）：
    python -m samp.mcp --transport stdio --read-only
 3. 打印客户端接入配置 JSON：
@@ -16,7 +16,7 @@ import json
 import os
 import sys
 
-from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB, ROOT_DIR
+from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB
 
 
 def _build_client_config(host: str, port: int, root_dir: str, read_only: bool) -> dict:
@@ -55,7 +55,7 @@ def _build_client_config(host: str, port: int, root_dir: str, read_only: bool) -
     }
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     from . import config as app_config
 
     parser = argparse.ArgumentParser(description="启动 SAMP MCP 服务（支持 Streamable HTTP 与 Stdio）")
@@ -78,11 +78,20 @@ def main() -> None:
         help="HTTP 模式可选管理员口令（设置后 MCP 写工具需携带 X-Admin-Token / Bearer Token）",
     )
     parser.add_argument("--print-config", action="store_true", help="打印主流 AI 客户端接入配置 JSON 并退出")
-    args = parser.parse_args()
-    cfg = app_config.apply_cli_config(args, service="mcp")
+    args = parser.parse_args(argv)
+    # 兼容 port=0 绑定系统随机空闲端口（不进入 normalize_port 1..65535 校验）
+    is_ephemeral_port = args.port == 0 and not isinstance(args.port, bool)
+    cfg = app_config.configure(
+        workspace=args.workspace,
+        runtime=args.runtime,
+        scene=args.scene,
+        host=args.host,
+        port=None if is_ephemeral_port else args.port,
+        service="mcp",
+    )
     effective_root = args.root_dir if args.root_dir else str(cfg.scene_dir)
     mcp_host = cfg.host
-    mcp_port = cfg.get_port("mcp")
+    mcp_port = 0 if is_ephemeral_port else cfg.get_port("mcp")
 
     if args.print_config:
         print(json.dumps(_build_client_config(mcp_host, mcp_port, effective_root, args.read_only), ensure_ascii=False, indent=2))

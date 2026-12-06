@@ -407,9 +407,13 @@
   function genId(prefix) {
     let hex = "";
     try {
-      const a = new Uint8Array(5);
-      crypto.getRandomValues(a);
-      hex = Array.from(a).map((b) => b.toString(16).padStart(2, "0")).join("");
+      if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+        const a = new Uint8Array(5);
+        crypto.getRandomValues(a);
+        hex = Array.from(a).map((b) => b.toString(16).padStart(2, "0")).join("");
+      } else {
+        hex = Math.random().toString(16).slice(2, 12);
+      }
     } catch {
       hex = Math.random().toString(16).slice(2, 12);
     }
@@ -714,18 +718,48 @@
     const str = String(text || "");
     if (!str) return;
     let ok = false;
-    try { await navigator.clipboard.writeText(str); ok = true; } catch {}
-    if (!ok) {
-      try {
+    if (window.SAMP && typeof window.SAMP.safeCopyText === "function") {
+      ok = await window.SAMP.safeCopyText(str);
+    } else {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try { await navigator.clipboard.writeText(str); ok = true; } catch {}
+      }
+      if (!ok) {
+        const prevActive = document.activeElement;
+        const openDialogs = document.querySelectorAll("dialog[open]");
+        const host = openDialogs.length ? openDialogs[openDialogs.length - 1] : document.body;
         const ta = document.createElement("textarea");
         ta.value = str;
+        ta.setAttribute("readonly", "");
         ta.style.position = "fixed";
+        ta.style.top = "0";
+        ta.style.left = "-9999px";
         ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        ok = document.execCommand("copy");
-        ta.remove();
-      } catch {}
+        ta.style.pointerEvents = "none";
+        host.appendChild(ta);
+        const onCopy = (event) => {
+          if (event.clipboardData) {
+            event.clipboardData.setData("text/plain", str);
+            event.preventDefault();
+            ok = true;
+          }
+        };
+        document.addEventListener("copy", onCopy);
+        try {
+          ta.focus({ preventScroll: true });
+          ta.select();
+          ta.setSelectionRange(0, str.length);
+          ok = document.execCommand("copy") || ok;
+        } catch {
+          /* 忽略同步复制异常 */
+        } finally {
+          document.removeEventListener("copy", onCopy);
+          ta.remove();
+          if (prevActive && typeof prevActive.focus === "function" && document.contains(prevActive)) {
+            try { prevActive.focus({ preventScroll: true }); } catch {}
+          }
+        }
+      }
     }
     if (ok && btnEl) {
       const orig = btnEl.dataset.orig || btnEl.textContent;

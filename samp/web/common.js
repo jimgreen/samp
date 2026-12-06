@@ -11,6 +11,73 @@ const esc = (value) =>
     "'": "&#39;"
   }[ch]));
 
+/** 生成兼容非 HTTPS 局域网 HTTP 环境的标准 RFC4122 UUID v4。 */
+function safeRandomUUID() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** 兼容非 HTTPS 局域网 HTTP 与模态 <dialog open>（Top Layer）的统一剪贴板写入。 */
+async function safeCopyText(value) {
+  const text = String(value ?? "");
+  if (!text) return false;
+  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      /* 非安全上下文或权限受限时自动回退至同步选区复制 */
+    }
+  }
+  const prevActive = document.activeElement;
+  const openDialogs = document.querySelectorAll("dialog[open]");
+  const host = openDialogs.length ? openDialogs[openDialogs.length - 1] : document.body;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "0";
+  textarea.style.left = "-9999px";
+  textarea.style.opacity = "0";
+  textarea.style.pointerEvents = "none";
+  host.appendChild(textarea);
+  let copied = false;
+  const onCopy = (event) => {
+    if (event.clipboardData) {
+      event.clipboardData.setData("text/plain", text);
+      event.preventDefault();
+      copied = true;
+    }
+  };
+  document.addEventListener("copy", onCopy);
+  try {
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    copied = document.execCommand("copy") || copied;
+  } catch {
+    /* 忽略同步复制异常 */
+  } finally {
+    document.removeEventListener("copy", onCopy);
+    textarea.remove();
+    if (prevActive && typeof prevActive.focus === "function" && document.contains(prevActive)) {
+      try { prevActive.focus({ preventScroll: true }); } catch {}
+    }
+  }
+  return copied;
+}
+
 /* ===================== 统一 1.5px 线宽矢量图标集 ===================== */
 const ICONS = {
   edit: '<svg class="ico ico-xs" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
@@ -1697,6 +1764,8 @@ function renderFieldChecks(container, fields, checked, fieldTypes = {}, fieldLab
 window.SAMP = {
   $,
   esc,
+  safeRandomUUID,
+  safeCopyText,
   t,
   ICONS,
   getLang,

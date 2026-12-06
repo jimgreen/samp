@@ -17,6 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import config as app_config
 from .ai_harness import SampAiHarness
 from .exporters import build_parquet_bytes, build_xlsx_workbook, export_capabilities
 from .fleet import FleetAggregator
@@ -24,7 +25,7 @@ from .governance import AuthManager
 from .manual import ensure_manual_pdf_bytes, render_manual_download_html, render_manual_online_html
 from .mcp_server import SERVER_INFO, SUPPORTED_PROTOCOL_VERSIONS, SampMcpServer
 from .scheduler import SamplingScheduler
-from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB, ROOT_DIR, SQLITE_DIR, Store
+from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB, Store
 
 LOGGER = logging.getLogger("samp")
 WEB_DIR = Path(__file__).with_name("web")
@@ -252,9 +253,16 @@ def create_app(
     admin_password: str | None = None,
     mcp_read_only: bool = False,
     mcp_tool_prefix: str = "samp_",
+    *,
+    workspace: str | Path | None = None,
+    runtime: str | Path | None = None,
+    scene: str | Path | None = None,
 ) -> FastAPI:
     """构建 SAMP FastAPI 应用，统一托管配置、调度、查询、存储治理、访问控制与 Streamable HTTP MCP 接口。"""
-    store = Store(definition_db, source_db, result_dir, root_dir=root_dir)
+    effective_root = root_dir
+    if effective_root is None and (workspace is not None or runtime is not None or scene is not None):
+        effective_root = app_config.get_scene_dir(workspace=workspace, runtime=runtime, scene=scene)
+    store = Store(definition_db, source_db, result_dir, root_dir=effective_root)
     scheduler = SamplingScheduler(store, workers=workers, align=align)
     auth_manager = AuthManager(scheduler.runtime_store, initial_password=admin_password)
     fleet_aggregator = FleetAggregator(store, scheduler, scheduler.runtime_store)
