@@ -184,18 +184,39 @@
     });
   }
 
+  function pruneSelectedToVisible(rows = visibleDefinitions()) {
+    const visibleIds = new Set(rows.map((d) => d.id));
+    [...state.selectedIds].forEach((id) => {
+      if (!visibleIds.has(id)) state.selectedIds.delete(id);
+    });
+  }
+
+  function syncCheckAllState(rows = visibleDefinitions()) {
+    const checkAll = $("check-all");
+    if (!checkAll) return;
+    if (!rows.length) {
+      checkAll.checked = false;
+      checkAll.indeterminate = false;
+      return;
+    }
+    const checkedCount = rows.filter((d) => state.selectedIds.has(d.id)).length;
+    checkAll.checked = checkedCount === rows.length;
+    checkAll.indeterminate = checkedCount > 0 && checkedCount < rows.length;
+  }
+
   function renderTable() {
     const rows = visibleDefinitions();
     const tbody = $("def-tbody");
-    const checkAll = $("check-all");
+    pruneSelectedToVisible(rows);
 
     if (!rows.length) {
       tbody.innerHTML = `<tr><td colspan="11" class="empty-cell">${esc(t("empty.dash"))}</td></tr>`;
-      checkAll.checked = false;
+      syncCheckAllState(rows);
+      updateBatchButtons();
       return;
     }
 
-    checkAll.checked = rows.every((d) => state.selectedIds.has(d.id));
+    syncCheckAllState(rows);
 
     tbody.innerHTML = rows
       .map((d) => {
@@ -2115,6 +2136,8 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids })
       });
+      state.selectedIds.clear();
+      updateBatchButtons();
       toast(
         t("def.toast_batch_sample", { ok: (res.completed || []).length, fail: (res.failed || []).length }),
         (res.failed || []).length ? "error" : "ok"
@@ -2463,10 +2486,12 @@
     // 主表筛选与操作
     $("def-search").addEventListener("input", (e) => {
       state.keyword = e.target.value;
+      pruneSelectedToVisible();
       renderTable();
     });
     $("def-status").addEventListener("change", (e) => {
       state.statusFilter = e.target.value;
+      pruneSelectedToVisible();
       renderTable();
     });
     $("btn-refresh").addEventListener("click", loadAll);

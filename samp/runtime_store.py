@@ -13,7 +13,20 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, TypeVar
+
+T = TypeVar("T")
+
+SQLITE_BUSY_RETRY_COUNT = 4
+SQLITE_BUSY_BASE_DELAY = 0.05
+
+
+def _is_sqlite_busy_error(exc: BaseException) -> bool:
+    """判断异常是否为 SQLite 锁繁忙或数据库被锁定错误。"""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 
 class RuntimeStore:
@@ -30,12 +43,32 @@ class RuntimeStore:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=15, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=15000")
         try:
             with conn:
                 yield conn
         finally:
             conn.close()
+
+    def _run_write_with_retry(
+        self,
+        fn: Callable[[sqlite3.Connection], T],
+        *,
+        retries: int = SQLITE_BUSY_RETRY_COUNT,
+        base_delay: float = SQLITE_BUSY_BASE_DELAY,
+    ) -> T:
+        """在互斥锁与写事务内执行回调，遇短暂 SQLITE_BUSY/locked 时自动退避重试。"""
+        max_attempts = max(1, int(retries) + 1)
+        for attempt in range(max_attempts):
+            try:
+                with self._lock, self._connect() as conn:
+                    return fn(conn)
+            except sqlite3.OperationalError as exc:
+                if _is_sqlite_busy_error(exc) and attempt < max_attempts - 1:
+                    time.sleep(min(0.4, base_delay * (2**attempt)))
+                    continue
+                raise
+        raise RuntimeError("运行态写事务重试状态异常")
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -191,7 +224,8 @@ class RuntimeStore:
     ) -> tuple[bool, int | None]:
         """尝试获取或续约全局调度器租约，避免 Web 与独立 sampler 双重采样。"""
         now = int(time.time())
-        with self._lock, self._connect() as conn:
+
+        def _tx(conn: sqlite3.Connection) -> tuple[bool, int | None]:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT pid, enabled, updated_at FROM scheduler_heartbeat WHERE id=1").fetchone()
             if row is not None:
@@ -214,23 +248,27 @@ class RuntimeStore:
                 """,
                 (pid, mode, int(align), int(workers), now, now),
             )
-        return True, pid
+            return True, pid
+
+        return self._run_write_with_retry(_tx)
 
     def release_scheduler(self, pid: int) -> None:
         now = int(time.time())
-        with self._lock, self._connect() as conn:
-            conn.execute(
+        self._run_write_with_retry(
+            lambda conn: conn.execute(
                 "UPDATE scheduler_heartbeat SET enabled=0, updated_at=? WHERE id=1 AND pid=?",
                 (now, pid),
             )
+        )
 
     def update_cycle_error(self, pid: int, error: str) -> None:
         now = int(time.time())
-        with self._lock, self._connect() as conn:
-            conn.execute(
+        self._run_write_with_retry(
+            lambda conn: conn.execute(
                 "UPDATE scheduler_heartbeat SET last_error=?, updated_at=? WHERE id=1 AND pid=?",
                 (error, now, pid),
             )
+        )
 
     def record_execution(
         self,
@@ -248,7 +286,8 @@ class RuntimeStore:
         """持久化单点执行快照、汇总计数与执行日志。"""
         now = int(time.time())
         is_ok = status == "ok"
-        with self._lock, self._connect() as conn:
+
+        def _tx(conn: sqlite3.Connection) -> None:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
@@ -325,22 +364,26 @@ class RuntimeStore:
                         (f"samp_id={samp_id}: {error}", now),
                     )
 
+        self._run_write_with_retry(_tx)
+
     def update_next_runs(self, mapping: dict[int, int | None]) -> None:
         if not mapping:
             return
         now = int(time.time())
-        with self._lock, self._connect() as conn:
-            conn.executemany(
+        rows = [(samp_id, nxt, now) for samp_id, nxt in mapping.items()]
+        self._run_write_with_retry(
+            lambda conn: conn.executemany(
                 """
                 INSERT INTO definition_state(samp_id, last_status, success_count, fail_count, next_run_at, updated_at)
                 VALUES (?, 'idle', 0, 0, ?, ?)
                 ON CONFLICT(samp_id) DO UPDATE SET next_run_at=excluded.next_run_at, updated_at=excluded.updated_at
                 """,
-                ((samp_id, nxt, now) for samp_id, nxt in mapping.items()),
+                rows,
             )
+        )
 
     def prune_definitions(self, active_ids: set[int]) -> None:
-        with self._lock, self._connect() as conn:
+        def _tx(conn: sqlite3.Connection) -> None:
             if not active_ids:
                 conn.execute("DELETE FROM definition_state")
                 conn.execute("DELETE FROM threshold_rules")
@@ -349,6 +392,8 @@ class RuntimeStore:
                 ids_list = list(active_ids)
                 conn.execute(f"DELETE FROM definition_state WHERE samp_id NOT IN ({placeholders})", ids_list)
                 conn.execute(f"DELETE FROM threshold_rules WHERE samp_id NOT IN ({placeholders})", ids_list)
+
+        self._run_write_with_retry(_tx)
 
     def get_heartbeat(self, lease_seconds: int = 15) -> dict[str, Any] | None:
         with self._connect() as conn:

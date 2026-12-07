@@ -10,7 +10,20 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, TypeVar
+
+T = TypeVar("T")
+
+SQLITE_BUSY_RETRY_COUNT = 4
+SQLITE_BUSY_BASE_DELAY = 0.05
+
+
+def _is_sqlite_busy_error(exc: BaseException) -> bool:
+    """判断异常是否为 SQLite 锁繁忙或数据库被锁定错误。"""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 from .rtdb_schema import REGISTRY_TABLES, sync_table
 from .schedule import TYPE_TO_MODE, normalize_schedule
@@ -296,24 +309,47 @@ class Store:
 
     @classmethod
     @contextmanager
-    def _connect(cls, path: str | Path) -> Iterator[sqlite3.Connection]:
+    def _connect(cls, path: str | Path, *, enable_wal: bool = True) -> Iterator[sqlite3.Connection]:
         db_str = str(path)
         conn = sqlite3.connect(db_str, timeout=30, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        try:
-            if db_str not in cls._wal_initialized_dbs:
-                conn.execute("PRAGMA journal_mode=WAL")
-                cls._wal_initialized_dbs.add(db_str)
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA temp_store=MEMORY")
-        except sqlite3.Error:
-            pass
+        conn.execute("PRAGMA busy_timeout=30000")
+        if enable_wal:
+            try:
+                if db_str not in cls._wal_initialized_dbs:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    cls._wal_initialized_dbs.add(db_str)
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA temp_store=MEMORY")
+            except sqlite3.Error:
+                pass
         try:
             with conn:
                 yield conn
         finally:
             conn.close()
+
+    def _run_write_with_retry(
+        self,
+        path: str | Path,
+        fn: Callable[[sqlite3.Connection], T],
+        *,
+        enable_wal: bool = True,
+        retries: int = SQLITE_BUSY_RETRY_COUNT,
+        base_delay: float = SQLITE_BUSY_BASE_DELAY,
+    ) -> T:
+        """在库级锁与事务内执行写操作，遇短暂 SQLITE_BUSY/locked 时自动退避重试。"""
+        max_attempts = max(1, int(retries) + 1)
+        for attempt in range(max_attempts):
+            try:
+                with self._db_lock(path), self._connect(path, enable_wal=enable_wal) as conn:
+                    return fn(conn)
+            except sqlite3.OperationalError as exc:
+                if _is_sqlite_busy_error(exc) and attempt < max_attempts - 1:
+                    time.sleep(min(0.4, base_delay * (2**attempt)))
+                    continue
+                raise
+        raise RuntimeError("写事务重试状态异常")
 
     @staticmethod
     @contextmanager
@@ -322,7 +358,7 @@ class Store:
         uri = resolved.as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=30, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=30000")
         try:
             with conn:
                 yield conn
@@ -946,25 +982,30 @@ class Store:
             now,
         )
         migrated_files: list[str] = []
-        with self._db_lock(self.definition_db), self._connect(self.definition_db) as conn:
+
+        def _upsert_tx(conn: sqlite3.Connection) -> tuple[int, list[str]]:
+            local_migrated: list[str] = []
             if samp_id is None:
-                samp_id = int(
+                new_id = int(
                     conn.execute(
                         "INSERT INTO samp_define(samp_name,source_database,source_table,target_dir,target_name,items_json,field_name,samp_type,samp_time,schedule_json,filter_value,enabled,trigger_flag,trigger_time,created_at,updated_at) "
                         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         values,
                     ).lastrowid
                 )
-            else:
-                prev = conn.execute("SELECT * FROM samp_define WHERE id=?", (samp_id,)).fetchone()
-                if prev is not None and do_rename:
-                    old_spec = self._spec_from_row(prev)
-                    if old_spec["conflict_key"] != new_spec["conflict_key"]:
-                        migrated_files = self._migrate_result_databases(old_spec, new_spec)
-                conn.execute(
-                    "UPDATE samp_define SET samp_name=?,source_database=?,source_table=?,target_dir=?,target_name=?,items_json=?,field_name=?,samp_type=?,samp_time=?,schedule_json=?,filter_value=?,enabled=?,updated_at=? WHERE id=?",
-                    (*values[:12], values[15], samp_id),
-                )
+                return new_id, local_migrated
+            prev = conn.execute("SELECT * FROM samp_define WHERE id=?", (samp_id,)).fetchone()
+            if prev is not None and do_rename:
+                old_spec = self._spec_from_row(prev)
+                if old_spec["conflict_key"] != new_spec["conflict_key"]:
+                    local_migrated = self._migrate_result_databases(old_spec, new_spec)
+            conn.execute(
+                "UPDATE samp_define SET samp_name=?,source_database=?,source_table=?,target_dir=?,target_name=?,items_json=?,field_name=?,samp_type=?,samp_time=?,schedule_json=?,filter_value=?,enabled=?,updated_at=? WHERE id=?",
+                (*values[:12], values[15], samp_id),
+            )
+            return samp_id, local_migrated
+
+        samp_id, migrated_files = self._run_write_with_retry(self.definition_db, _upsert_tx)
         self._invalidate_definition_cache()
         result = self.get_definition(samp_id)  # type: ignore[return-value]
         if migrated_files:
@@ -1174,8 +1215,10 @@ class Store:
         return {"created": created, "updated": updated, "skipped": skipped, "errors": errors}
 
     def delete_definition(self, samp_id: int) -> bool:
-        with self._db_lock(self.definition_db), self._connect(self.definition_db) as conn:
-            deleted = conn.execute("DELETE FROM samp_define WHERE id=?", (samp_id,)).rowcount > 0
+        deleted = self._run_write_with_retry(
+            self.definition_db,
+            lambda conn: conn.execute("DELETE FROM samp_define WHERE id=?", (samp_id,)).rowcount > 0,
+        )
         if deleted:
             self._invalidate_definition_cache()
         return deleted
@@ -1186,15 +1229,22 @@ class Store:
         if not ids:
             return 0
         placeholders = ",".join("?" for _ in ids)
-        with self._db_lock(self.definition_db), self._connect(self.definition_db) as conn:
-            deleted = conn.execute(f"DELETE FROM samp_define WHERE id IN ({placeholders})", ids).rowcount
+        deleted = self._run_write_with_retry(
+            self.definition_db,
+            lambda conn: conn.execute(f"DELETE FROM samp_define WHERE id IN ({placeholders})", ids).rowcount,
+        )
         if deleted:
             self._invalidate_definition_cache()
         return int(deleted)
 
     def set_enabled(self, samp_id: int, enabled: bool) -> dict[str, Any] | None:
-        with self._db_lock(self.definition_db), self._connect(self.definition_db) as conn:
-            conn.execute("UPDATE samp_define SET enabled=?,updated_at=? WHERE id=?", (int(enabled), int(time.time()), samp_id))
+        self._run_write_with_retry(
+            self.definition_db,
+            lambda conn: conn.execute(
+                "UPDATE samp_define SET enabled=?,updated_at=? WHERE id=?",
+                (int(enabled), int(time.time()), samp_id),
+            ),
+        )
         self._invalidate_definition_cache()
         return self.get_definition(samp_id)
 
@@ -1205,11 +1255,13 @@ class Store:
             return 0
         placeholders = ",".join("?" for _ in ids)
         now = int(time.time())
-        with self._db_lock(self.definition_db), self._connect(self.definition_db) as conn:
-            updated = conn.execute(
+        updated = self._run_write_with_retry(
+            self.definition_db,
+            lambda conn: conn.execute(
                 f"UPDATE samp_define SET enabled=?,updated_at=? WHERE id IN ({placeholders})",
                 [int(enabled), now, *ids],
-            ).rowcount
+            ).rowcount,
+        )
         if updated:
             self._invalidate_definition_cache()
         return int(updated)
@@ -1908,12 +1960,13 @@ class Store:
             )
             prepared.append((item, fields, rows, field_types))
 
-        total_written = 0
-        tables_written: list[str] = []
-        item_results: list[dict[str, Any]] = []
-        written_batches: list[tuple[str, str, list[tuple[str, dict[str, Any]]]]] = []
-
-        with self._db_lock(db_path), self._connect(db_path) as conn:
+        def _write_samples_tx(
+            conn: sqlite3.Connection,
+        ) -> tuple[int, list[str], list[dict[str, Any]], list[tuple[str, str, list[tuple[str, dict[str, Any]]]]]]:
+            local_total = 0
+            local_tables: list[str] = []
+            local_items: list[dict[str, Any]] = []
+            local_batches: list[tuple[str, str, list[tuple[str, dict[str, Any]]]]] = []
             conn.execute("BEGIN IMMEDIATE")
             for item, fields, rows, field_types in prepared:
                 table = item["target_table"] or default_table
@@ -1967,11 +2020,11 @@ class Store:
                     with self._schema_cache_lock:
                         self._synced_result_schemas.pop(schema_key, None)
                     raise
-                total_written += len(rows)
-                tables_written.append(table)
+                local_total += len(rows)
+                local_tables.append(table)
                 if on_rows_written is not None and rows:
-                    written_batches.append((item["source_table"], table, rows))
-                item_results.append(
+                    local_batches.append((item["source_table"], table, rows))
+                local_items.append(
                     {
                         "item_id": item["item_id"],
                         "source_table": item["source_table"],
@@ -1980,6 +2033,11 @@ class Store:
                         "rows_written": len(rows),
                     }
                 )
+            return local_total, local_tables, local_items, local_batches
+
+        total_written, tables_written, item_results, written_batches = self._run_write_with_retry(
+            db_path, _write_samples_tx
+        )
 
         with self._meta_cache_lock:
             self._result_meta_cache.pop(db_key, None)
@@ -3066,13 +3124,15 @@ class Store:
 
     def set_trigger_flag(self, samp_id: int, value: int = 1) -> dict[str, Any] | None:
         """设置指定采样点的内置触发标志位（samp_define.trigger_flag）。"""
-        with self._db_lock(self.definition_db), self._connect(self.definition_db) as conn:
-            cur = conn.execute(
+        updated = self._run_write_with_retry(
+            self.definition_db,
+            lambda conn: conn.execute(
                 "UPDATE samp_define SET trigger_flag=?, updated_at=? WHERE id=?",
                 (int(value), int(time.time()), samp_id),
-            )
-            if cur.rowcount <= 0:
-                return None
+            ).rowcount,
+        )
+        if updated <= 0:
+            return None
         self._invalidate_definition_cache()
         return self.get_definition(samp_id)
 
@@ -3097,17 +3157,21 @@ class Store:
         val = self._coerce_flag_literal(reset_value)
         if not isinstance(val, int):
             val = 0
-        with self._db_lock(self.definition_db), self._connect(self.definition_db) as conn:
-            conn.execute(
+        self._run_write_with_retry(
+            self.definition_db,
+            lambda conn: conn.execute(
                 "UPDATE samp_define SET trigger_flag=?, trigger_time=? WHERE id=?",
                 (val, int(sampled_at), samp_id),
-            )
+            ),
+        )
         self._invalidate_definition_cache()
 
     def mark_trigger_time(self, samp_id: int, sampled_at: int) -> None:
         """更新 samp_define.trigger_time（不修改 trigger_flag）。"""
-        with self._db_lock(self.definition_db), self._connect(self.definition_db) as conn:
-            conn.execute("UPDATE samp_define SET trigger_time=? WHERE id=?", (int(sampled_at), samp_id))
+        self._run_write_with_retry(
+            self.definition_db,
+            lambda conn: conn.execute("UPDATE samp_define SET trigger_time=? WHERE id=?", (int(sampled_at), samp_id)),
+        )
         self._invalidate_definition_cache()
 
     def read_external_trigger(self, cfg: dict[str, Any]) -> Any:
@@ -3132,7 +3196,10 @@ class Store:
             return row[0] if row is not None else None
 
     def reset_external_trigger(self, cfg: dict[str, Any], sampled_at: int, samp_id: int | None = None) -> None:
-        """将外部 SQLite 数据库标志位复位为 reset_value，并同步记录 trigger_time。"""
+        """将外部 SQLite 数据库标志位复位为 reset_value，并同步记录 trigger_time。
+
+        不擅自修改外部库 journal_mode，并在 filter 为空且目标表存在多行时阻止全表覆写。
+        """
         db_path = self.resolve_path(cfg["database"])
         if not db_path.is_file():
             return
@@ -3140,17 +3207,27 @@ class Store:
         column = str(cfg["column"])
         flt = str(cfg.get("filter") or "").strip()
         reset_val = self._coerce_flag_literal(str(cfg.get("reset_value", "0")))
-        with self._db_lock(db_path), self._connect(db_path) as conn:
+
+        def _reset_tx(conn: sqlite3.Connection) -> None:
             info = conn.execute(f"PRAGMA table_info({self._quote(table)})").fetchall()
             col_types = {str(r[1]): _normalize_sql_type(str(r[2])) for r in info}
             if column not in col_types:
                 return
             where_sql, flt_params, _ = self._build_filter_sql(flt, col_types) if flt else ("", [], [])
+            if not where_sql:
+                # 仅兼容单行控制表；多行表无过滤条件时严禁无 WHERE 全表覆写
+                row_count = int(conn.execute(f"SELECT COUNT(*) FROM {self._quote(table)}").fetchone()[0])
+                if row_count > 1:
+                    raise ValueError(
+                        f"外部触发标志表 {table} 存在 {row_count} 行记录，未配置 filter 过滤条件时禁止全表复位"
+                    )
             clause = f" WHERE {where_sql}" if where_sql else ""
             conn.execute(
                 f"UPDATE {self._quote(table)} SET {self._quote(column)}=?{clause}",
                 [reset_val, *flt_params],
             )
+
+        self._run_write_with_retry(db_path, _reset_tx, enable_wal=False)
         if samp_id is not None:
             self.mark_trigger_time(samp_id, sampled_at)
 
