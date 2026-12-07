@@ -117,6 +117,10 @@ class SamplingScheduler:
                     triggered_alarms.extend(found)
             except Exception as exc:
                 LOGGER.warning("阈值越限评估异常 samp_id=%s: %s", s_id, exc)
+                from .runtime_log import get_runtime_logger
+                rlog = get_runtime_logger()
+                if rlog is not None:
+                    rlog.log_throttled(f"samp:threshold:{s_id}", "ERROR", "threshold", "evaluate_failed", f"阈值越限评估异常 samp_id={s_id}", cooldown_sec=60.0, exc=exc)
 
         try:
             with self._lock_for(samp_id):
@@ -388,6 +392,10 @@ class SamplingScheduler:
                                     self.store.mark_trigger_time(samp_id, now)
                         except Exception as exc:
                             LOGGER.warning("复位触发标志位失败 samp_id=%s: %s", samp_id, exc)
+                            from .runtime_log import get_runtime_logger
+                            rlog = get_runtime_logger()
+                            if rlog is not None:
+                                rlog.log_throttled(f"samp:flag_reset:{samp_id}", "ERROR", "flag_reset", "reset_failed", f"复位触发标志位失败 samp_id={samp_id}", cooldown_sec=60.0, exc=exc)
                         due.append((samp_id, now, "flag"))
                     continue
 
@@ -406,6 +414,10 @@ class SamplingScheduler:
             if self._conflict_pid != holder_pid:
                 self._conflict_pid = holder_pid
                 LOGGER.warning("检测到另一活跃调度进程 (pid=%s)，当前进程跳过自动采样", holder_pid)
+                from .runtime_log import get_runtime_logger
+                rlog = get_runtime_logger()
+                if rlog is not None:
+                    rlog.log("WARNING", "scheduler", "lease_conflict", f"检测到另一活跃调度进程 (pid={holder_pid})，当前进程跳过自动采样")
             return False
         self._conflict_pid = None
 
@@ -453,6 +465,10 @@ class SamplingScheduler:
                 except Exception as exc:
                     LOGGER.warning("调度循环异常: %s", exc)
                     self.runtime_store.update_cycle_error(self._pid, str(exc))
+                    from .runtime_log import get_runtime_logger
+                    rlog = get_runtime_logger()
+                    if rlog is not None:
+                        rlog.log_throttled("samp:run_loop", "ERROR", "scheduler", "run_loop_error", "SAMP 后台调度主循环异常", cooldown_sec=60.0, exc=exc)
                 elapsed = time.monotonic() - started
                 self._stop_event.wait(timeout=max(0.05, 0.5 - elapsed))
         finally:

@@ -492,6 +492,11 @@ class RetentionManager:
                         errors.append(f"容量清理 {rel} 失败: {exc}")
 
             status = "error" if errors else "ok"
+            if errors:
+                from .runtime_log import get_runtime_logger
+                rlog = get_runtime_logger()
+                if rlog is not None:
+                    rlog.log("ERROR", "retention", "retention_errors", f"数据保留期归档/清理存在 {len(errors)} 项错误：{' ; '.join(errors[:3])}")
             detail = {
                 "policy": policy,
                 "archived": archived,
@@ -687,12 +692,24 @@ class ThresholdEngine:
 
     def _dispatch_webhook_async(self, alarm_id: int, url: str, payload: dict[str, Any], cfg: dict[str, Any]) -> None:
         def _worker() -> None:
-            ok, detail = self._send_webhook_sync(url, payload, cfg)
-            self.runtime_store.update_alarm_webhook_status(alarm_id, "ok" if ok else "error", detail)
-            if not ok:
-                LOGGER.warning("阈值告警 #%s 推送失败 (%s): %s", alarm_id, url or cfg.get("template"), detail)
+            try:
+                ok, detail = self._send_webhook_sync(url, payload, cfg)
+                self.runtime_store.update_alarm_webhook_status(alarm_id, "ok" if ok else "error", detail)
+                if not ok:
+                    LOGGER.warning("阈值告警 #%s 推送失败 (%s): %s", alarm_id, url or cfg.get("template"), detail)
+                    from .runtime_log import get_runtime_logger
+                    rlog = get_runtime_logger()
+                    if rlog is not None:
+                        rlog.log_throttled(f"samp:webhook:{url or cfg.get('template')}", "ERROR", "webhook", "push_failed", f"阈值告警 #{alarm_id} 推送失败：{detail}", cooldown_sec=60.0)
+            except Exception as exc:
+                LOGGER.warning("阈值告警 #%s 异步推送线程异常: %s", alarm_id, exc)
+                from .runtime_log import get_runtime_logger
+                rlog = get_runtime_logger()
+                if rlog is not None:
+                    rlog.log_throttled("samp:webhook:worker", "ERROR", "webhook", "worker_crash", f"阈值告警 #{alarm_id} 异步推送线程异常", cooldown_sec=60.0, exc=exc)
 
-        self._pool.submit(_worker)
+        if not getattr(self, "_closed", False):
+            self._pool.submit(_worker)
 
     def test_webhook(self, override_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         cfg = normalize_webhook_config(override_cfg) if override_cfg is not None else self.get_webhook_config()

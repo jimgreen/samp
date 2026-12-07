@@ -198,6 +198,11 @@ class FleetAggregator:
         except Exception as exc:
             err_msg = str(exc)
 
+        from .runtime_log import get_runtime_logger
+        rlog = get_runtime_logger()
+        if rlog is not None:
+            rlog.log_throttled(f"samp:fleet:{nid}", "WARNING", "fleet", "node_offline", f"边缘节点 {name} ({base_url}) 离线：{err_msg}", cooldown_sec=120.0)
+
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return (
             {

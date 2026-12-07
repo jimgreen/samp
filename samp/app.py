@@ -265,6 +265,10 @@ def create_app(
         effective_root = app_config.get_scene_dir(workspace=workspace, runtime=runtime, scene=scene)
     store = Store(definition_db, source_db, result_dir, root_dir=effective_root)
     scheduler = SamplingScheduler(store, workers=workers, align=align)
+    from .runtime_log import configure_runtime_logger, render_runtime_log_viewer_html
+    rt_db_path = getattr(scheduler.runtime_store, "db_path", None)
+    rlog_dir = (Path(str(rt_db_path)).resolve().parent / "logs") if rt_db_path else (Path(store.result_dir).resolve() / "logs")
+    runtime_file_logger = configure_runtime_logger(rlog_dir, module="samp", env_prefix="SAMP")
     auth_manager = AuthManager(scheduler.runtime_store, initial_password=admin_password)
     fleet_aggregator = FleetAggregator(store, scheduler, scheduler.runtime_store)
     mcp_server = SampMcpServer(
@@ -1141,6 +1145,78 @@ def create_app(
         if not removed:
             raise HTTPException(404, "结果库文件不存在")
         return {"ok": True, "filename": filename}
+
+    @app.get("/runtime-logs", response_class=HTMLResponse)
+    def runtime_logs_viewer():
+        return HTMLResponse(
+            render_runtime_log_viewer_html(
+                module_title="SAMP 运行日志文件 (.log)",
+                api_prefix="/api/runtime/file-logs",
+                back_url="/runtime",
+            )
+        )
+
+    @app.get("/api/runtime/file-logs/files")
+    def runtime_file_log_list(date: str = "", name: str = ""):
+        return runtime_file_logger.list_files(date_str=date, name_filter=name)
+
+    @app.get("/api/runtime/file-logs/read")
+    def runtime_file_log_read(
+        file: str = "",
+        date: str = "",
+        name: str = "",
+        level: str = "",
+        type: str = "",
+        keyword: str = "",
+        limit: int = Query(500, ge=1, le=5000),
+        order: str = "desc",
+    ):
+        try:
+            return runtime_file_logger.read_logs(
+                file_name=file,
+                date_str=date,
+                name_filter=name,
+                level=level,
+                log_type=type,
+                keyword=keyword,
+                limit=limit,
+                order=order,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+
+    @app.get("/api/runtime/file-logs/download")
+    def runtime_file_log_download(file: str = ""):
+        try:
+            fpath = runtime_file_logger.resolve_file_path(file)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+        return Response(
+            content=fpath.read_bytes(),
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fpath.name}"'},
+        )
+
+    @app.get("/api/runtime/file-logs/config")
+    def runtime_file_log_config():
+        return runtime_file_logger.get_config()
+
+    @app.put("/api/runtime/file-logs/config")
+    def runtime_file_log_set_config(payload: dict[str, Any] = Body(...)):
+        if "retention_days" not in payload:
+            raise HTTPException(400, "缺少 retention_days 参数")
+        try:
+            return runtime_file_logger.set_retention_days(payload["retention_days"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/runtime/file-logs/cleanup")
+    def runtime_file_log_cleanup():
+        return runtime_file_logger.cleanup_expired(force=True)
 
     @app.get("/api/runtime/logs")
     def runtime_logs(limit: int = Query(100, ge=1, le=200), status: str = Query("all")):
