@@ -5,7 +5,7 @@
 2. Streamable HTTP 传输（挂载于 SAMP Web `/mcp`，复用同一 Store / Scheduler / FleetAggregator 实例）。
 
 内置：
-- 28 个高内聚业务工具（Tools），覆盖采样定义、源库探索、触发采样、历史查询、多格式导出、归档治理、模板告警与多节点汇聚；
+- 32 个高内聚业务工具（Tools），覆盖采样定义、源库探索、触发采样、历史查询、多格式导出、归档治理、按天运行日志文件治理、模板告警与多节点汇聚；
 - 6 个静态资源 + 1 个动态资源模板（Resources）；
 - 4 个高频值班运维提示词模板（Prompts）；
 - 可选只读模式（`read_only=True`）及与 AuthManager 联动的写操作权限校验。
@@ -25,6 +25,7 @@ from typing import Any, Callable
 from .exporters import build_parquet_bytes, build_xlsx_workbook, export_capabilities
 from .fleet import FleetAggregator
 from .governance import normalize_threshold_rules
+from .runtime_log import DailyRuntimeLogger, configure_runtime_logger, get_runtime_logger
 from .scheduler import SamplingScheduler
 from .store import Store
 
@@ -148,7 +149,7 @@ class SampMcpServer:
             "destructive": ds,
         }
 
-    # ===================== 注册全部 28 个业务工具 =====================
+    # ===================== 注册全部 32 个业务工具 =====================
 
     def _register_all_tools(self) -> None:
         # ---------- 1. 系统与运行监控 ----------
@@ -191,6 +192,74 @@ class SampMcpServer:
                 idempotent=True,
             ),
             self._tool_get_runtime_logs,
+        )
+        self._register(
+            _tool_def(
+                "samp_list_runtime_log_files",
+                "列出按天滚动存储的运行日志文件（.log），支持按日期与文件名关键词过滤。",
+                properties={
+                    "date": {"type": "string", "description": "可选日期过滤（格式 YYYY-MM-DD）", "default": ""},
+                    "filename": {"type": "string", "description": "可选文件名关键词过滤", "default": ""},
+                },
+                read_only=True,
+                idempotent=True,
+            ),
+            self._tool_list_runtime_log_files,
+        )
+        self._register(
+            _tool_def(
+                "samp_query_runtime_log_content",
+                "查询按天运行日志文件（.log）明细内容，支持按日期、文件名、关键字、级别与条数上限筛选。",
+                properties={
+                    "date": {"type": "string", "description": "可选日期过滤（格式 YYYY-MM-DD）", "default": ""},
+                    "filename": {"type": "string", "description": "可选日志文件名（精确 .log 文件名或文件名关键词）", "default": ""},
+                    "keyword": {"type": "string", "description": "可选日志内容关键字过滤", "default": ""},
+                    "level": {
+                        "type": "string",
+                        "enum": ["", "INFO", "WARNING", "ERROR", "DEBUG"],
+                        "description": "可选日志级别过滤：INFO / WARNING / ERROR / DEBUG",
+                        "default": "",
+                    },
+                    "log_type": {"type": "string", "description": "可选日志分类过滤（如 threshold / fleet / scheduler）", "default": ""},
+                    "limit": {"type": "integer", "description": "返回条数上限（1-5000，默认 200）", "default": 200},
+                    "order": {
+                        "type": "string",
+                        "enum": ["desc", "asc"],
+                        "description": "排序方向：desc=最新在前（默认），asc=时间正序",
+                        "default": "desc",
+                    },
+                },
+                read_only=True,
+                idempotent=True,
+            ),
+            self._tool_query_runtime_log_content,
+        )
+        self._register(
+            _tool_def(
+                "samp_get_runtime_log_retention",
+                "获取按天运行日志文件的当前保留天数策略与日志目录配置。",
+                read_only=True,
+                idempotent=True,
+            ),
+            self._tool_get_runtime_log_retention,
+        )
+        self._register(
+            _tool_def(
+                "samp_set_runtime_log_retention",
+                "设置按天运行日志文件保留天数（1..3650）并立即清理过期日志文件。",
+                properties={
+                    "retention_days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 3650,
+                        "description": "运行日志保留天数（1 到 3650 之间的整数）",
+                    },
+                },
+                required=["retention_days"],
+                read_only=False,
+                idempotent=True,
+            ),
+            self._tool_set_runtime_log_retention,
         )
 
         # ---------- 2. 源数据库探索 ----------
@@ -674,6 +743,59 @@ class SampMcpServer:
         status = str(args.get("status") or "all")
         limit = max(1, min(200, int(args.get("limit") or 50)))
         return {"logs": self.scheduler.get_logs(limit=limit, status=status)}
+
+    def _get_file_logger(self) -> DailyRuntimeLogger:
+        """获取按天运行日志文件引擎；在独立 Stdio MCP 或未挂载 Web 时自动按默认路径初始化。"""
+        rlog = get_runtime_logger()
+        if rlog is not None:
+            return rlog
+        rt_db_path = getattr(self.scheduler.runtime_store, "db_path", None)
+        rlog_dir = (
+            (Path(str(rt_db_path)).resolve().parent / "logs")
+            if rt_db_path
+            else (Path(self.store.result_dir).resolve() / "logs")
+        )
+        return configure_runtime_logger(rlog_dir, module="samp", env_prefix="SAMP")
+
+    def _tool_list_runtime_log_files(self, args: dict[str, Any]) -> dict[str, Any]:
+        rlog = self._get_file_logger()
+        return rlog.list_files(
+            date_str=str(args.get("date") or ""),
+            name_filter=str(args.get("filename") or ""),
+        )
+
+    def _tool_query_runtime_log_content(self, args: dict[str, Any]) -> dict[str, Any]:
+        rlog = self._get_file_logger()
+        raw_filename = str(args.get("filename") or "").strip()
+        is_exact_file = raw_filename.lower().endswith(".log")
+        limit = max(1, min(5000, int(args.get("limit") or 200)))
+        return rlog.read_logs(
+            file_name=raw_filename if is_exact_file else "",
+            date_str=str(args.get("date") or ""),
+            name_filter="" if is_exact_file else raw_filename,
+            level=str(args.get("level") or ""),
+            log_type=str(args.get("log_type") or ""),
+            keyword=str(args.get("keyword") or ""),
+            limit=limit,
+            order=str(args.get("order") or "desc"),
+        )
+
+    def _tool_get_runtime_log_retention(self, _: dict[str, Any]) -> dict[str, Any]:
+        rlog = self._get_file_logger()
+        return rlog.get_config()
+
+    def _tool_set_runtime_log_retention(self, args: dict[str, Any]) -> dict[str, Any]:
+        if "retention_days" not in args:
+            raise ValueError("缺少必填参数 retention_days")
+        rlog = self._get_file_logger()
+        saved = rlog.set_retention_days(args["retention_days"])
+        cleanup = rlog.cleanup_expired(force=True)
+        return {
+            **saved,
+            "removed_files": cleanup.get("removed_files", 0),
+            "freed_bytes": cleanup.get("freed_bytes", 0),
+            "cleanup": cleanup,
+        }
 
     def _tool_list_source_databases(self, args: dict[str, Any]) -> dict[str, Any]:
         refresh = bool(args.get("refresh", False))
