@@ -12,11 +12,61 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
+from pathlib import Path
 import sys
 
 from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB
+
+
+def _load_web_daemon():
+    """动态加载公共后台脱离助手 D:\\codex\\web_daemon.py，缺失时安全降级。"""
+    candidates = [
+        Path(__file__).resolve().parents[2] / "web_daemon.py",
+        Path(r"D:\codex\web_daemon.py"),
+    ]
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                resolved = candidate.resolve()
+                existing = sys.modules.get("_codex_web_daemon")
+                if existing is not None and getattr(existing, "__file__", None):
+                    if Path(existing.__file__).resolve() == resolved:
+                        return existing
+                spec = importlib.util.spec_from_file_location("_codex_web_daemon", resolved)
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = mod
+                    spec.loader.exec_module(mod)
+                    return mod
+        except Exception:
+            continue
+    return None
+
+
+def _maybe_daemonize_http(
+    service_name: str,
+    *,
+    module: str,
+    argv: list[str] | None,
+    cwd: Path,
+    url_hint: str,
+) -> bool:
+    """仅对 HTTP 模式按需转入脱离终端的后台进程（Stdio 模式绝不调用）。"""
+    mod = _load_web_daemon()
+    if mod is None or not hasattr(mod, "maybe_daemonize"):
+        return False
+    daemonized, _ = mod.maybe_daemonize(
+        service_name,
+        module=module,
+        argv=list(sys.argv[1:] if argv is None else argv),
+        cwd=cwd,
+        log_dir=cwd / "logs",
+        url_hint=url_hint,
+    )
+    return bool(daemonized)
 
 
 def _build_client_config(
@@ -66,10 +116,10 @@ def _build_client_config(
 
 
 def main(argv: list[str] | None = None) -> None:
-    from pathlib import Path
     from . import config as app_config
     from .web_tls import add_tls_arguments, resolve_cli_tls
 
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="启动 SAMP MCP 服务（支持 Streamable HTTP 与 Stdio）")
     app_config.add_config_arguments(parser, service="mcp")
     parser.add_argument(
@@ -90,8 +140,10 @@ def main(argv: list[str] | None = None) -> None:
         help="HTTP 模式可选管理员口令（设置后 MCP 写工具需携带 X-Admin-Token / Bearer Token）",
     )
     parser.add_argument("--print-config", action="store_true", help="打印主流 AI 客户端接入配置 JSON 并退出")
+    parser.add_argument("--daemon", "--background", dest="daemon", action="store_true", help="HTTP 模式下强制转入脱离终端的后台守护运行")
+    parser.add_argument("--foreground", action="store_true", help="HTTP 模式下强制留在当前终端前台运行")
     add_tls_arguments(parser)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     # 兼容 port=0 绑定系统随机空闲端口（不进入 normalize_port 1..65535 校验）
     is_ephemeral_port = args.port == 0 and not isinstance(args.port, bool)
     cfg = app_config.configure(
@@ -105,8 +157,9 @@ def main(argv: list[str] | None = None) -> None:
     effective_root = args.root_dir if args.root_dir else str(cfg.scene_dir)
     mcp_host = cfg.host
     mcp_port = 0 if is_ephemeral_port else cfg.get_port("mcp")
+    project_root = Path(__file__).resolve().parent.parent
 
-    tls_paths = resolve_cli_tls(args, project_root=Path(__file__).resolve().parent.parent)
+    tls_paths = resolve_cli_tls(args, project_root=project_root)
     if args.print_config:
         print(
             json.dumps(
@@ -123,6 +176,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         return
 
+    # Stdio MCP 依赖父进程标准输入输出管道，绝不可转入后台！
     if args.transport == "stdio":
         from .fleet import FleetAggregator
         from .mcp_server import SampMcpServer, run_stdio_server
@@ -144,6 +198,17 @@ def main(argv: list[str] | None = None) -> None:
             run_stdio_server(server)
         finally:
             scheduler.threshold_engine.shutdown()
+        return
+
+    scheme = "https" if tls_paths is not None else "http"
+    hint_host = "127.0.0.1" if mcp_host in ("0.0.0.0", "::", "") else mcp_host
+    if _maybe_daemonize_http(
+        "samp-mcp",
+        module="samp.mcp",
+        argv=raw_argv,
+        cwd=project_root,
+        url_hint=f"{scheme}://{hint_host}:{mcp_port}/mcp",
+    ):
         return
 
     import uvicorn
