@@ -65,7 +65,16 @@ def _fmt_epoch(ts: Any) -> str:
     if ts is None or ts == "":
         return ""
     try:
-        return datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
+        raw = int(ts)
+        if raw >= 10**17:
+            ms = raw // 1_000_000
+            return datetime.fromtimestamp(ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        if raw >= 10**14:
+            ms = raw // 1_000
+            return datetime.fromtimestamp(ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        if raw >= 10**11:
+            return datetime.fromtimestamp(raw / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        return datetime.fromtimestamp(raw).strftime("%Y-%m-%d %H:%M:%S")
     except Exception:
         return str(ts)
 

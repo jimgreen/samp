@@ -270,7 +270,10 @@
   }
 
   function formatAxisTime(sec, spanSec) {
-    const d = new Date(sec * 1000);
+    const ms = typeof normalizeEpochMs === "function"
+      ? normalizeEpochMs(sec)
+      : (sec >= 1e17 ? Math.floor(sec / 1e6) : sec >= 1e14 ? Math.floor(sec / 1e3) : sec >= 1e11 ? sec : sec * 1000);
+    const d = new Date(ms);
     const p = (n) => String(n).padStart(2, "0");
     if (spanSec <= 3600 * 6) {
       return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;

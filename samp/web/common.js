@@ -1637,8 +1637,19 @@ function pad2(n) {
   return String(n).padStart(2, "0");
 }
 
+function normalizeEpochMs(raw) {
+  if (raw === null || raw === undefined || raw === "") return NaN;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return NaN;
+  if (num >= 1e17) return Math.floor(num / 1e6);
+  if (num >= 1e14) return Math.floor(num / 1e3);
+  if (num >= 1e11) return Math.trunc(num);
+  return Math.trunc(num * 1000);
+}
+
 function toLocalDateTimeInput(epochSeconds) {
-  const date = new Date(epochSeconds * 1000);
+  const ms = normalizeEpochMs(epochSeconds);
+  const date = new Date(ms);
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
@@ -1647,12 +1658,16 @@ function parseDateTimeInput(value) {
   return Math.floor(new Date(value).getTime() / 1000);
 }
 
-function formatTime(epochSeconds, compact = false) {
-  if (epochSeconds === null || epochSeconds === undefined) return t("empty.dash");
-  const date = new Date(Number(epochSeconds) * 1000);
+function formatTime(epochValue, compact = false, includeMs = false) {
+  if (epochValue === null || epochValue === undefined || epochValue === "") return t("empty.dash");
+  const rawNum = Number(epochValue);
+  const ms = normalizeEpochMs(epochValue);
+  const date = new Date(ms);
   if (Number.isNaN(date.getTime())) return t("empty.dash");
   const datePart = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
-  const timePart = `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  const showMs = includeMs || (Number.isFinite(rawNum) && rawNum >= 1e11);
+  const msPart = showMs ? `.${String(date.getMilliseconds()).padStart(3, "0")}` : "";
+  const timePart = `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}${msPart}`;
   return compact ? `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${timePart}` : `${datePart} ${timePart}`;
 }
 

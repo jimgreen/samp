@@ -481,7 +481,8 @@
     // X 轴首尾时间标签（后端返回字段为 time，兼容 finished_at）
     const fmtShort = (ts) => {
       if (!ts) return "";
-      const dt = new Date(Number(ts) * 1000);
+      const ms = typeof normalizeEpochMs === "function" ? normalizeEpochMs(ts) : Number(ts) * 1000;
+      const dt = new Date(ms);
       const p2 = (n) => String(n).padStart(2, "0");
       return `${p2(dt.getHours())}:${p2(dt.getMinutes())}:${p2(dt.getSeconds())}`;
     };
@@ -531,7 +532,7 @@
       const pt = state.trendPts[best];
       const lg = pt.row || {};
       const ts = Number(lg.time ?? lg.finished_at ?? 0);
-      const dt = ts ? new Date(ts * 1000) : null;
+      const dt = ts ? new Date(typeof normalizeEpochMs === "function" ? normalizeEpochMs(ts) : ts * 1000) : null;
       const p2 = (n) => String(n).padStart(2, "0");
       const tm = dt ? `${p2(dt.getHours())}:${p2(dt.getMinutes())}:${p2(dt.getSeconds())}` : "—";
       const isErr = lg.status === "error";
@@ -571,7 +572,7 @@
       listEl.innerHTML = logs
         .map((lg) => {
           const ts = Number(lg.time ?? lg.finished_at ?? 0);
-          const dt = ts ? new Date(ts * 1000) : null;
+          const dt = ts ? new Date(typeof normalizeEpochMs === "function" ? normalizeEpochMs(ts) : ts * 1000) : null;
           const p2 = (n) => String(n).padStart(2, "0");
           const tm = !dt || Number.isNaN(dt.getTime()) ? "—" : `${p2(dt.getHours())}:${p2(dt.getMinutes())}:${p2(dt.getSeconds())}`;
           const isErr = lg.status === "error";
@@ -596,7 +597,7 @@
       }
       listEl.innerHTML = alarms
         .map((a) => {
-          const dt = new Date(Number(a.time || 0) * 1000);
+          const dt = new Date(typeof normalizeEpochMs === "function" ? normalizeEpochMs(a.time || 0) : Number(a.time || 0) * 1000);
           const p2 = (n) => String(n).padStart(2, "0");
           const tm = Number.isNaN(dt.getTime()) ? "—" : `${p2(dt.getHours())}:${p2(dt.getMinutes())}:${p2(dt.getSeconds())}`;
           const bound = a.direction === "high" ? `>${a.max_value}` : `<${a.min_value}`;

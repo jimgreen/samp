@@ -412,6 +412,9 @@
               if (c === "sample_time") return `<td class="num freeze-1">${esc(formatTime(row[c]))}</td>`;
               if (c === "row_key") return `<td class="mono freeze-2" title="${esc(row[c])}">${esc(row[c])}</td>`;
               const val = row[c];
+              if ((c === "refresh_time" || c === "raw_time" || c.endsWith("_time_ms")) && val !== null && val !== "" && Number.isFinite(Number(val)) && Number(val) > 0) {
+                return `<td class="num" title="${esc(val)}">${esc(formatTime(val, false, true))}</td>`;
+              }
               const isNum = typeof val === "number" || (val !== null && val !== "" && Number.isFinite(Number(val)));
               const text = isNum ? formatNumber(val) : val ?? t("empty.dash");
               let diffCls = "";
