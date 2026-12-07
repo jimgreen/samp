@@ -19,8 +19,18 @@ import sys
 from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB
 
 
-def _build_client_config(host: str, port: int, root_dir: str, read_only: bool) -> dict:
-    base = f"http://{host}:{port}"
+def _build_client_config(
+    host: str,
+    port: int,
+    root_dir: str,
+    read_only: bool,
+    *,
+    tls_enabled: bool = False,
+) -> dict:
+    connect_host = "127.0.0.1" if host in ("0.0.0.0", "::", "[::]", "") else host
+    host_part = f"[{connect_host}]" if ":" in connect_host and not connect_host.startswith("[") else connect_host
+    scheme = "https" if tls_enabled else "http"
+    base = f"{scheme}://{host_part}:{port}"
     stdio_args = ["-m", "samp.mcp", "--transport", "stdio", "--root-dir", root_dir]
     if read_only:
         stdio_args.append("--read-only")
@@ -96,8 +106,21 @@ def main(argv: list[str] | None = None) -> None:
     mcp_host = cfg.host
     mcp_port = 0 if is_ephemeral_port else cfg.get_port("mcp")
 
+    tls_paths = resolve_cli_tls(args, project_root=Path(__file__).resolve().parent.parent)
     if args.print_config:
-        print(json.dumps(_build_client_config(mcp_host, mcp_port, effective_root, args.read_only), ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                _build_client_config(
+                    mcp_host,
+                    mcp_port,
+                    effective_root,
+                    args.read_only,
+                    tls_enabled=tls_paths is not None,
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return
 
     if args.transport == "stdio":
@@ -136,7 +159,6 @@ def main(argv: list[str] | None = None) -> None:
         mcp_read_only=bool(args.read_only),
         mcp_tool_prefix=args.tool_prefix,
     )
-    tls_paths = resolve_cli_tls(args, project_root=Path(__file__).resolve().parent.parent)
     uvicorn_kwargs: dict = {"host": mcp_host, "port": mcp_port}
     if tls_paths is not None:
         uvicorn_kwargs["ssl_certfile"] = str(tls_paths[0])
