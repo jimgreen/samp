@@ -1014,16 +1014,53 @@
           const displayRows = rows.slice(0, 8);
           ctx.font = "11px JetBrains Mono, Consolas, monospace";
           const lineHeight = 16;
-          let boxW = ctx.measureText(header).width + 20;
-          for (const r of displayRows) {
-            const w = ctx.measureText(`${r.label}  ${formatAxisVal(r.val)}`).width + 28;
-            if (w > boxW) boxW = w;
+          const padX = 8;
+          const lblStartX = 19;
+          const colGap = 12;
+          // 仅在超宽时按像素截断左侧名称，确保右侧数值完整无损
+          const fitText = (text, maxW) => {
+            const s = String(text ?? "");
+            if (maxW <= 0) return "";
+            if (ctx.measureText(s).width <= maxW) return s;
+            const ell = "…";
+            const ellW = ctx.measureText(ell).width;
+            if (ellW >= maxW) return "";
+            let lo = 0;
+            let hi = s.length;
+            while (lo < hi) {
+              const mid = Math.ceil((lo + hi) / 2);
+              if (ctx.measureText(s.slice(0, mid)).width + ellW <= maxW) lo = mid;
+              else hi = mid - 1;
+            }
+            return lo > 0 ? s.slice(0, lo) + ell : ell;
+          };
+
+          const rowMetrics = displayRows.map((r) => {
+            const label = String(r.label ?? "");
+            const valText = formatAxisVal(r.val);
+            return {
+              ...r,
+              label,
+              valText,
+              labelW: ctx.measureText(label).width,
+              valW: ctx.measureText(valText).width,
+            };
+          });
+          let idealW = ctx.measureText(header).width + padX * 2;
+          for (const m of rowMetrics) {
+            const w = lblStartX + m.labelW + colGap + m.valW + padX;
+            if (w > idealW) idealW = w;
           }
-          const boxH = 14 + (displayRows.length + 1) * lineHeight;
+          const maxBoxW = Math.max(140, Math.floor(plot.w - 8));
+          const boxW = Math.min(Math.ceil(idealW), maxBoxW);
+          const boxH = 14 + (rowMetrics.length + 1) * lineHeight;
           let bx = cx + 10;
-          if (bx + boxW > plot.x + plot.w) bx = cx - boxW - 10;
-          if (bx < plot.x) bx = plot.x + 4;
-          const by = plot.y + 6;
+          if (bx + boxW > plot.x + plot.w - 4) bx = cx - boxW - 10;
+          bx = Math.max(plot.x + 4, Math.min(plot.x + plot.w - boxW - 4, bx));
+          let by = plot.y + 6;
+          if (by + boxH > plot.y + plot.h - 4) {
+            by = Math.max(plot.y + 4, plot.y + plot.h - boxH - 4);
+          }
 
           ctx.fillStyle = pal.labelBg;
           ctx.strokeStyle = pal.labelBorder;
@@ -1036,17 +1073,18 @@
           ctx.fillStyle = pal.text;
           ctx.textAlign = "left";
           ctx.textBaseline = "top";
-          ctx.fillText(header, bx + 8, by + 6);
+          ctx.fillText(fitText(header, boxW - padX * 2), bx + padX, by + 6);
 
-          displayRows.forEach((r, idx) => {
+          rowMetrics.forEach((m, idx) => {
             const ry = by + 6 + (idx + 1) * lineHeight;
-            ctx.fillStyle = r.color;
-            ctx.fillRect(bx + 8, ry + 3, 7, 7);
+            ctx.fillStyle = m.color;
+            ctx.fillRect(bx + padX, ry + 3, 7, 7);
+            const maxLblW = Math.max(16, boxW - lblStartX - colGap - m.valW - padX);
             ctx.fillStyle = pal.labelText;
             ctx.textAlign = "left";
-            ctx.fillText(r.label, bx + 19, ry);
+            ctx.fillText(fitText(m.label, maxLblW), bx + lblStartX, ry);
             ctx.textAlign = "right";
-            ctx.fillText(formatAxisVal(r.val), bx + boxW - 8, ry);
+            ctx.fillText(m.valText, bx + boxW - padX, ry);
           });
         }
       }

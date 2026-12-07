@@ -842,7 +842,10 @@
   position: absolute;
   z-index: 20;
   pointer-events: none;
-  max-width: 240px;
+  width: max-content;
+  max-width: calc(100% - 16px);
+  box-sizing: border-box;
+  overflow-x: hidden;
   padding: 6px 9px;
   border-radius: 7px;
   background: var(--bg-surface);
@@ -859,12 +862,31 @@
 
 .dash-trend-tip .tip-title {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   font-weight: 700;
 }
 
+.dash-trend-tip .tip-title-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dash-trend-tip .tip-title .mono,
+.dash-trend-tip .tip-meta .tip-val {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .dash-trend-tip .tip-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
   color: var(--text-secondary);
 }
 

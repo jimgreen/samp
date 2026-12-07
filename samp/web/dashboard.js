@@ -537,14 +537,24 @@
       const tm = dt ? `${p2(dt.getHours())}:${p2(dt.getMinutes())}:${p2(dt.getSeconds())}` : "—";
       const isErr = lg.status === "error";
       tip.innerHTML =
-        `<div class="tip-title">${esc(lg.samp_name || `#${lg.samp_id}`)} <span class="mono">${esc(tm)}</span></div>` +
-        `<div class="tip-meta">${Number(lg.rows_written || 0)} ${esc(t("dash.kpi_rows_unit"))} · ${Number(lg.duration_ms || 0)}ms · <strong class="${isErr ? "text-danger" : "text-ok"}">${esc(isErr ? t("state.error") : t("state.ok"))}</strong></div>` +
+        `<div class="tip-title"><span class="tip-title-name">${esc(lg.samp_name || `#${lg.samp_id}`)}</span><span class="mono">${esc(tm)}</span></div>` +
+        `<div class="tip-meta"><span class="tip-val">${Number(lg.rows_written || 0)} ${esc(t("dash.kpi_rows_unit"))}</span><span>·</span><span class="tip-val">${Number(lg.duration_ms || 0)}ms</span><span>·</span><strong class="tip-val ${isErr ? "text-danger" : "text-ok"}">${esc(isErr ? t("state.error") : t("state.ok"))}</strong></div>` +
         (isErr && lg.message ? `<div class="tip-err">${esc(lg.message)}</div>` : "");
       tip.classList.remove("hidden");
-      const left = Math.min(rect.width - tip.offsetWidth - 8, Math.max(8, pt.x + 10));
-      const top = Math.max(6, pt.y - tip.offsetHeight - 8);
-      tip.style.left = `${left}px`;
-      tip.style.top = `${top}px`;
+      // 测量前先复位坐标并按绘图区宽度限制上限，避免被旧 left 挤压失真
+      tip.style.left = "0px";
+      tip.style.top = "0px";
+      tip.style.maxWidth = `${Math.max(160, Math.floor(rect.width - 16))}px`;
+      const tipW = tip.offsetWidth;
+      const tipH = tip.offsetHeight;
+      let left = pt.x + 12;
+      if (left + tipW > rect.width - 8) left = pt.x - tipW - 12;
+      left = Math.max(8, Math.min(Math.max(8, rect.width - tipW - 8), left));
+      let top = pt.y - tipH - 8;
+      if (top < 6) top = pt.y + 10;
+      top = Math.max(6, Math.min(Math.max(6, rect.height - tipH - 6), top));
+      tip.style.left = `${Math.round(left)}px`;
+      tip.style.top = `${Math.round(top)}px`;
     });
 
     canvas.addEventListener("mouseleave", () => {
