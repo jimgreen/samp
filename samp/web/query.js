@@ -60,7 +60,7 @@
     if (!host) return null;
     qTimeWindow = window.ScadaTimeWindow.create({
       unit: "hour",
-      panMode: "left",
+      panMode: "right",
       onChange: (st, range) => {
         state.activeRange = Number.isFinite(st.pinnedMs) ? null : st.unit;
         applyWindowRange(range);
@@ -83,7 +83,7 @@
       year: "year",
     };
     const unit = unitMap[kind] || "hour";
-    const panMode = kind === "today" ? "right" : (qTimeWindow ? qTimeWindow.getState().panMode : "left");
+    const panMode = "right";
     state.activeRange = unit;
     const tw = ensureQueryTimeWindow();
     if (tw) {
