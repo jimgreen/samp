@@ -408,6 +408,19 @@
       ctx.restore();
 
       ctx.drawImage(this.canvas, 0, Math.round(legendH * dpr));
+      if (typeof window.scadaExportFile === "function") {
+        out.toBlob((blob) => {
+          if (blob) {
+            void window.scadaExportFile({ title: "导出采样曲线图片", filename, blob, mime: "image/png" });
+          } else {
+            const link = document.createElement("a");
+            link.download = filename;
+            link.href = out.toDataURL("image/png");
+            link.click();
+          }
+        }, "image/png");
+        return;
+      }
       const link = document.createElement("a");
       link.download = filename;
       link.href = out.toDataURL("image/png");

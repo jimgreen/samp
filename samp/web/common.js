@@ -646,8 +646,8 @@ function initPortalSidebar() {
       return (
         `<div class="flyout-head"><span>${esc(labelText)}</span><span class="flyout-group-tag">${esc(groupTitle)}</span></div>` +
         `<a class="flyout-link" href="/manual" target="_blank" rel="noopener"><span>${esc(t("manual.view_online"))}</span><span>↗</span></a>` +
-        `<a class="flyout-link" href="/manual/download/html" download="SAMP软件说明书.html"><span>${esc(t("manual.download_html"))}</span><span>↓</span></a>` +
-        `<a class="flyout-link" href="/manual/download/pdf" download="SAMP软件说明书.pdf"><span>${esc(t("manual.download_pdf"))}</span><span>↓</span></a>`
+        `<a class="flyout-link" href="/manual/download/html" download="SAMP软件说明书.html" data-export-file data-export-title="导出 SAMP 软件说明书 (HTML)" data-export-filename="SAMP软件说明书.html" data-export-mime="text/html;charset=utf-8"><span>${esc(t("manual.download_html"))}</span><span>↓</span></a>` +
+        `<a class="flyout-link" href="/manual/download/pdf" download="SAMP软件说明书.pdf" data-export-file data-export-title="导出 SAMP 软件说明书 (PDF)" data-export-filename="SAMP软件说明书.pdf" data-export-mime="application/pdf"><span>${esc(t("manual.download_pdf"))}</span><span>↓</span></a>`
       );
     }
 

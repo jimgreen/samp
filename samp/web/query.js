@@ -46,24 +46,54 @@
     chart: null
   };
 
-  function setTimeRange(kind) {
-    state.activeRange = kind;
-    const now = Math.floor(Date.now() / 1000);
-    let start = now - 3600;
-    if (kind === "15m") start = now - 900;
-    else if (kind === "hour") start = now - 3600;
-    else if (kind === "day") start = now - 86400;
-    else if (kind === "7d") start = now - 86400 * 7;
-    else if (kind === "today") {
-      const d = new Date();
-      d.setHours(0, 0, 0, 0);
-      start = Math.floor(d.getTime() / 1000);
-    }
-    $("q-start").value = toLocalDateTimeInput(start);
-    $("q-end").value = toLocalDateTimeInput(now);
-    $("q-ranges").querySelectorAll("[data-range]").forEach((btn) => {
-      btn.classList.toggle("active-chip", btn.dataset.range === kind);
+  let qTimeWindow = null;
+
+  function applyWindowRange(range) {
+    if (!range) return;
+    $("q-start").value = toLocalDateTimeInput(Math.floor(range.start / 1000));
+    $("q-end").value = toLocalDateTimeInput(Math.floor(range.end / 1000));
+  }
+
+  function ensureQueryTimeWindow() {
+    if (qTimeWindow || !window.ScadaTimeWindow) return qTimeWindow;
+    const host = $("q-ranges");
+    if (!host) return null;
+    qTimeWindow = window.ScadaTimeWindow.create({
+      unit: "hour",
+      panMode: "left",
+      onChange: (st, range) => {
+        state.activeRange = Number.isFinite(st.pinnedMs) ? null : st.unit;
+        applyWindowRange(range);
+        runQuery(0, false, true);
+      },
     });
+    host.replaceChildren(qTimeWindow.el);
+    return qTimeWindow;
+  }
+
+  function setTimeRange(kind) {
+    const unitMap = {
+      "15m": "minute",
+      minute: "minute",
+      hour: "hour",
+      today: "day",
+      day: "day",
+      "7d": "month",
+      month: "month",
+      year: "year",
+    };
+    const unit = unitMap[kind] || "hour";
+    const panMode = kind === "today" ? "right" : (qTimeWindow ? qTimeWindow.getState().panMode : "left");
+    state.activeRange = unit;
+    const tw = ensureQueryTimeWindow();
+    if (tw) {
+      tw.setState({ unit, panMode, pinnedMs: null }, { silent: true });
+      applyWindowRange(tw.getRange());
+      return;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    $("q-start").value = toLocalDateTimeInput(now - 3600);
+    $("q-end").value = toLocalDateTimeInput(now);
   }
 
   function currentDefinition() {
@@ -580,7 +610,24 @@
     if (req.itemId) params.set("item_id", req.itemId);
     if (req.rowKeys.length) params.set("row_keys", req.rowKeys.join(","));
     if (fmt === "xlsx") params.set("all_items", "true");
-    window.location.href = `/api/query/${req.id}/export?${params.toString()}`;
+    const url = `/api/query/${req.id}/export?${params.toString()}`;
+    const ext = fmt === "xlsx" ? "xlsx" : (fmt === "parquet" ? "parquet" : "csv");
+    const mimeMap = {
+      csv: "text/csv;charset=utf-8",
+      xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      parquet: "application/octet-stream",
+    };
+    const filename = `samp_${req.id}_${Date.now()}.${ext}`;
+    if (typeof window.scadaExportFile === "function") {
+      void window.scadaExportFile({
+        title: `导出采样数据 (${ext.toUpperCase()})`,
+        filename,
+        url,
+        mime: mimeMap[ext] || "application/octet-stream",
+      });
+      return;
+    }
+    window.location.href = url;
   }
 
   function updateAutoRefresh() {
@@ -711,18 +758,7 @@
       });
     });
 
-    $("q-ranges").addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-range]");
-      if (!btn) return;
-      setTimeRange(btn.dataset.range);
-      runQuery(0, false, true);
-    });
-    $("q-start").addEventListener("change", () => {
-      state.activeRange = null;
-    });
-    $("q-end").addEventListener("change", () => {
-      state.activeRange = null;
-    });
+    ensureQueryTimeWindow();
 
     $("q-def").addEventListener("change", async () => {
       state.snapTime = "";
@@ -854,7 +890,7 @@
   const paramView = urlParams.get("view");
   const paramRefLow = urlParams.get("ref_low");
   const paramRefHigh = urlParams.get("ref_high");
-  setTimeRange(["15m", "hour", "today", "day", "7d"].includes(paramRange) ? paramRange : "hour");
+  setTimeRange(["15m", "minute", "hour", "today", "day", "7d", "month", "year"].includes(paramRange) ? paramRange : "hour");
   if (["shared", "normalized", "stacked"].includes(paramMode)) {
     $("chart-modes").querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === paramMode));
     state.chart.setMode(paramMode);

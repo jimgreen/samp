@@ -2206,7 +2206,18 @@
   async function exportJson() {
     try {
       const data = await api("/api/definitions/export");
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+      const text = JSON.stringify(data, null, 2);
+      if (typeof window.scadaExportFile === "function") {
+        const res = await window.scadaExportFile({
+          title: "导出采样定义 JSON",
+          filename: "samp_definitions.json",
+          content: text,
+          mime: "application/json;charset=utf-8",
+        });
+        if (res?.mode === "server") toast(`已保存到 ${res.relativePath}`);
+        return;
+      }
+      const blob = new Blob([text], { type: "application/json;charset=utf-8" });
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
       link.download = "samp_definitions.json";

@@ -775,6 +775,10 @@
   }
 
   function downloadFile(content, filename, mime) {
+    if (typeof window.scadaExportFile === "function") {
+      void window.scadaExportFile({ title: "导出 AI 内容", filename, content: String(content ?? ""), mime: mime || "text/plain;charset=utf-8" });
+      return;
+    }
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
