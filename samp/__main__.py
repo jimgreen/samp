@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import os
 
+from pathlib import Path
 from . import config as app_config
 from .store import DEFAULT_DEFINITION_DB, DEFAULT_RESULT_DIR, DEFAULT_SOURCE_DB
-from .web_tls import add_tls_arguments, resolve_tls_paths
+from .web_tls import add_tls_arguments, resolve_cli_tls
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -57,7 +58,7 @@ def main(argv: list[str] | None = None) -> None:
         mcp_read_only=bool(args.mcp_read_only),
         mcp_tool_prefix=args.mcp_tool_prefix,
     )
-    tls_paths = resolve_tls_paths(args.ssl_cert, args.ssl_key)
+    tls_paths = resolve_cli_tls(args, project_root=Path(__file__).resolve().parent.parent)
     uvicorn_kwargs: dict = {"host": bind_host, "port": bind_port}
     if tls_paths is not None:
         uvicorn_kwargs["ssl_certfile"] = str(tls_paths[0])

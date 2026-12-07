@@ -56,8 +56,9 @@ def _build_client_config(host: str, port: int, root_dir: str, read_only: bool) -
 
 
 def main(argv: list[str] | None = None) -> None:
+    from pathlib import Path
     from . import config as app_config
-    from .web_tls import add_tls_arguments, resolve_tls_paths
+    from .web_tls import add_tls_arguments, resolve_cli_tls
 
     parser = argparse.ArgumentParser(description="启动 SAMP MCP 服务（支持 Streamable HTTP 与 Stdio）")
     app_config.add_config_arguments(parser, service="mcp")
@@ -135,7 +136,7 @@ def main(argv: list[str] | None = None) -> None:
         mcp_read_only=bool(args.read_only),
         mcp_tool_prefix=args.tool_prefix,
     )
-    tls_paths = resolve_tls_paths(args.ssl_cert, args.ssl_key)
+    tls_paths = resolve_cli_tls(args, project_root=Path(__file__).resolve().parent.parent)
     uvicorn_kwargs: dict = {"host": mcp_host, "port": mcp_port}
     if tls_paths is not None:
         uvicorn_kwargs["ssl_certfile"] = str(tls_paths[0])
