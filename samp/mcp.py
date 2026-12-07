@@ -57,6 +57,7 @@ def _build_client_config(host: str, port: int, root_dir: str, read_only: bool) -
 
 def main(argv: list[str] | None = None) -> None:
     from . import config as app_config
+    from .web_tls import add_tls_arguments, resolve_tls_paths
 
     parser = argparse.ArgumentParser(description="启动 SAMP MCP 服务（支持 Streamable HTTP 与 Stdio）")
     app_config.add_config_arguments(parser, service="mcp")
@@ -78,6 +79,7 @@ def main(argv: list[str] | None = None) -> None:
         help="HTTP 模式可选管理员口令（设置后 MCP 写工具需携带 X-Admin-Token / Bearer Token）",
     )
     parser.add_argument("--print-config", action="store_true", help="打印主流 AI 客户端接入配置 JSON 并退出")
+    add_tls_arguments(parser)
     args = parser.parse_args(argv)
     # 兼容 port=0 绑定系统随机空闲端口（不进入 normalize_port 1..65535 校验）
     is_ephemeral_port = args.port == 0 and not isinstance(args.port, bool)
@@ -133,7 +135,12 @@ def main(argv: list[str] | None = None) -> None:
         mcp_read_only=bool(args.read_only),
         mcp_tool_prefix=args.tool_prefix,
     )
-    uvicorn.run(app, host=mcp_host, port=mcp_port)
+    tls_paths = resolve_tls_paths(args.ssl_cert, args.ssl_key)
+    uvicorn_kwargs: dict = {"host": mcp_host, "port": mcp_port}
+    if tls_paths is not None:
+        uvicorn_kwargs["ssl_certfile"] = str(tls_paths[0])
+        uvicorn_kwargs["ssl_keyfile"] = str(tls_paths[1])
+    uvicorn.run(app, **uvicorn_kwargs)
 
 
 if __name__ == "__main__":
