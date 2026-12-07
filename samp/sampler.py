@@ -52,7 +52,7 @@ def run(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="SAMP 独立自动采样进程")
     app_config.add_config_arguments(parser, include_server=False)
-    parser.add_argument("--root-dir", default=None, help="兼容旧参数：工作根目录（未指定时由 workspace/runtime/scene 推导）")
+    parser.add_argument("--root-dir", default=None, help="兼容旧参数：工作根目录（未指定时由 workspace/scene/runtime 推导）")
     parser.add_argument("--db", default=str(DEFAULT_DEFINITION_DB), help="采样定义库路径（默认相对根目录）")
     parser.add_argument("--source-db", default=str(DEFAULT_SOURCE_DB), help="默认源库路径（默认相对根目录）")
     parser.add_argument("--result-dir", default=str(DEFAULT_RESULT_DIR), help="年度结果库存储目录（默认相对根目录）")

@@ -128,7 +128,7 @@ def main(argv: list[str] | None = None) -> None:
         default="http",
         help="传输协议：http=Streamable HTTP（推荐，默认）| stdio=标准输入输出管道",
     )
-    parser.add_argument("--root-dir", default=None, help="兼容旧参数：工作根目录（未指定时由 workspace/runtime/scene 推导）")
+    parser.add_argument("--root-dir", default=None, help="兼容旧参数：工作根目录（未指定时由 workspace/scene/runtime 推导）")
     parser.add_argument("--db", default=str(DEFAULT_DEFINITION_DB), help="采样定义库路径（相对根目录）")
     parser.add_argument("--source-db", default=str(DEFAULT_SOURCE_DB), help="默认源库路径（相对根目录）")
     parser.add_argument("--result-dir", default=str(DEFAULT_RESULT_DIR), help="结果库目录（相对根目录）")

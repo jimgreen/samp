@@ -168,18 +168,30 @@ class BaseRuntimeConfig:
         return self.ports_dict.get(key, self.port)
 
     @property
-    def runtime_dir(self) -> Path:
-        return self.workspace / self.runtime if self.runtime else self.workspace
-
-    @property
-    def scene_dir(self) -> Path:
-        base = self.runtime_dir
-        target = Path(os.path.abspath(base / self.scene)) if self.scene else base
+    def scene_root_dir(self) -> Path:
+        """当前场景共享根目录（``<workspace>/<scene>``；``scene`` 为空时等于 ``workspace``）。"""
+        target = Path(os.path.abspath(self.workspace / self.scene)) if self.scene else self.workspace
         try:
             target.relative_to(self.workspace)
         except ValueError as exc:
             raise ValueError(f"scene 路径不能超出 workspace 根目录：{self.scene!r}") from exc
         return target
+
+    @property
+    def runtime_dir(self) -> Path:
+        """当前场景运行态目录（``<workspace>[/<scene>][/<runtime>]``）。"""
+        base = self.scene_root_dir
+        target = Path(os.path.abspath(base / self.runtime)) if self.runtime else base
+        try:
+            target.relative_to(self.workspace)
+        except ValueError as exc:
+            raise ValueError(f"runtime 路径不能超出 workspace 根目录：{self.runtime!r}") from exc
+        return target
+
+    @property
+    def scene_dir(self) -> Path:
+        """当前场景生效根目录（``<workspace>[/<scene>][/<runtime>]``，等同于 ``runtime_dir``）。"""
+        return self.runtime_dir
 
     @property
     def sqldb_dir(self) -> Path:
@@ -206,7 +218,7 @@ class RuntimeConfig(BaseRuntimeConfig):
 
     @property
     def samp_dir(self) -> Path:
-        """SAMP 默认存储目录（当指定 runtime/scene 时落于 ``sqldb/samp``，否则落于 ``<workspace>/samp``）。"""
+        """SAMP 默认存储目录（当指定 scene/runtime 时落于 ``sqldb/samp``，否则落于 ``<workspace>/samp``）。"""
         if self.runtime or self.scene:
             return self.sqldb_dir / "samp"
         return self.scene_dir / "samp"
